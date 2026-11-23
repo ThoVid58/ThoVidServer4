@@ -1065,6 +1065,84 @@ async function getBearerUser(req) {
     return firebaseAdmin.auth().verifyIdToken(match[1]);
 }
 
+
+// -------------------- SERVER-SIDE VIDEO VIEW COUNTING --------------------
+// The browser reports a qualifying watch after 10 seconds of real playback.
+// This endpoint, not client-side Firebase writes, owns the counter increment.
+// A Firebase transaction enforces one counted view per identity/video per 30m.
+app.post("/views/:videoId", async (req, res) => {
+    try {
+        if (!firebaseAdminReady) {
+            return res.status(503).json({ success:false, error:"View counting is not configured on this server." });
+        }
+        const videoId = String(req.params.videoId || "");
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(videoId)) {
+            return res.status(400).json({ success:false, error:"Invalid video ID." });
+        }
+
+        let user = null;
+        if (req.headers.authorization) user = await getBearerUser(req);
+
+        const db = firebaseAdmin.database();
+        const videoRef = db.ref("videos").child(videoId);
+        const videoSnap = await videoRef.get();
+        if (!videoSnap.exists()) {
+            return res.status(404).json({ success:false, error:"Video not found." });
+        }
+        const video = videoSnap.val() || {};
+        if (video.terminated || video.banned) {
+            return res.status(403).json({ success:false, error:"This video is unavailable." });
+        }
+
+        // Signed-in viewers use their UID. Signed-out viewers use a one-way
+        // hash of IP + user-agent; raw network identifiers are never stored.
+        const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
+            .split(",")[0].trim();
+        const ua = String(req.headers["user-agent"] || "").slice(0, 300);
+        const identity = user
+            ? "u_" + user.uid
+            : "a_" + crypto.createHash("sha256").update(ip + "|" + ua).digest("hex");
+        const receiptKey = crypto.createHash("sha256").update(identity + "|" + videoId).digest("hex");
+        const receiptRef = db.ref("videoViewReceipts").child(receiptKey);
+        const now = Date.now();
+        let duplicate = false;
+
+        const receiptResult = await receiptRef.transaction(previous => {
+            const lastCountedAt = Number(previous || 0);
+            if (lastCountedAt > 0 && now - lastCountedAt < 30 * 60 * 1000) {
+                duplicate = true;
+                return;
+            }
+            return now;
+        });
+
+        if (duplicate || !receiptResult.committed) {
+            return res.set("Cache-Control", "no-store").json({
+                success:true, counted:false, reason:"cooldown", views:Number(video.views || 0)
+            });
+        }
+
+        const countResult = await videoRef.transaction(current => {
+            if (!current || current.terminated || current.banned) return;
+            current.views = Number(current.views || 0) + 1;
+            return current;
+        });
+        if (!countResult.committed) {
+            await receiptRef.remove().catch(() => {});
+            return res.status(409).json({ success:false, error:"The video is no longer available." });
+        }
+
+        res.set("Cache-Control", "no-store").json({
+            success:true, counted:true, views:Number(countResult.snapshot.val()?.views || 0)
+        });
+    } catch (error) {
+        console.error("VIDEO VIEW COUNT ERROR:", error.message || error);
+        res.status(error.message === "Sign in is required." ? 401 : 500).json({
+            success:false, error:error.message || "Could not count this video view."
+        });
+    }
+});
+
 // Account deletion is a two-stage, owner-authenticated operation.
 // Each upload server deletes ONLY its own Drive files. A database marker ensures
 // the finalizing server never removes Firebase Auth before the media cleanup.
