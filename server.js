@@ -441,7 +441,9 @@ app.get("/health", (req, res) => {
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
         liveStreamingEnabled: firebaseAdminReady,
-        cors: "enabled"
+        cors: "enabled",
+        corsOrigin: "*",
+        viewCounting: "2-second client qualification; server-side 30-minute cooldown"
     });
 });
 
@@ -1140,16 +1142,60 @@ app.post("/views/:videoId", async (req, res) => {
 
         const countResult = await videoRef.transaction(current => {
             if (!current || current.terminated || current.banned) return;
-            current.views = Number(current.views || 0) + 1;
+            const previousViews = Number(current.views || 0);
+            current.views = (Number.isFinite(previousViews) && previousViews >= 0
+                ? previousViews
+                : 0) + 1;
             return current;
         });
+
+        let countedViews = Number(countResult.snapshot.val()?.views || 0);
+
         if (!countResult.committed) {
-            await receiptRef.remove().catch(() => {});
-            return res.status(409).json({ success:false, error:"The video is no longer available." });
+            // Re-check the record before reporting it unavailable. A failed
+            // transaction can also be a transient Firebase transaction abort;
+            // that must not be misreported to the viewer as a deleted video.
+            const latestSnap = await videoRef.get();
+            if (!latestSnap.exists()) {
+                await receiptRef.remove().catch(() => {});
+                return res.status(404).json({
+                    success:false,
+                    error:"Video not found."
+                });
+            }
+
+            const latestVideo = latestSnap.val() || {};
+            if (latestVideo.terminated || latestVideo.banned) {
+                await receiptRef.remove().catch(() => {});
+                return res.status(403).json({
+                    success:false,
+                    error:"This video is unavailable."
+                });
+            }
+
+            // Retry the increment against the views child. This keeps the
+            // counter atomic while avoiding an unnecessary abort of the whole
+            // video-record transaction.
+            const viewsResult = await videoRef.child("views").transaction(value => {
+                const previousViews = Number(value || 0);
+                return (Number.isFinite(previousViews) && previousViews >= 0
+                    ? previousViews
+                    : 0) + 1;
+            });
+
+            if (!viewsResult.committed) {
+                await receiptRef.remove().catch(() => {});
+                return res.status(503).json({
+                    success:false,
+                    error:"The view counter is temporarily busy. Please try again."
+                });
+            }
+
+            countedViews = Number(viewsResult.snapshot.val() || 0);
         }
 
         res.set("Cache-Control", "no-store").json({
-            success:true, counted:true, views:Number(countResult.snapshot.val()?.views || 0)
+            success:true, counted:true, views:countedViews
         });
     } catch (error) {
         console.error("VIDEO VIEW COUNT ERROR:", error.message || error);
