@@ -85,6 +85,7 @@ app.use((req, res, next) => {
     next();
 });
 
+app.use(express.text({ type: "text/plain", limit: "1mb" }));
 app.use(express.json({ limit: "1mb" }));
 
 const storage = multer.diskStorage({
@@ -1067,7 +1068,7 @@ async function getBearerUser(req) {
 
 
 // -------------------- SERVER-SIDE VIDEO VIEW COUNTING --------------------
-// The browser reports a qualifying watch after 10 seconds of real playback.
+// The browser reports a qualifying watch after 2 seconds of real playback.
 // This endpoint, not client-side Firebase writes, owns the counter increment.
 // A Firebase transaction enforces one counted view per identity/video per 30m.
 app.post("/views/:videoId", async (req, res) => {
@@ -1080,8 +1081,23 @@ app.post("/views/:videoId", async (req, res) => {
             return res.status(400).json({ success:false, error:"Invalid video ID." });
         }
 
+        // The frontend sends text/plain to avoid a CORS OPTIONS preflight
+        // when opened from file:// (Origin: null). Parse its JSON text body
+        // and verify the Firebase ID token here, on the server.
+        let body = req.body;
+        if (typeof body === "string") {
+            try { body = JSON.parse(body || "{}"); }
+            catch { body = {}; }
+        }
+
         let user = null;
-        if (req.headers.authorization) user = await getBearerUser(req);
+        const idToken = String(body?.idToken || "").trim();
+        if (idToken) {
+            user = await firebaseAdmin.auth().verifyIdToken(idToken);
+        } else if (req.headers.authorization) {
+            // Keep compatibility with older frontend versions.
+            user = await getBearerUser(req);
+        }
 
         const db = firebaseAdmin.database();
         const videoRef = db.ref("videos").child(videoId);
