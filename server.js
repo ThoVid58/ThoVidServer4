@@ -1013,6 +1013,77 @@ async function handleDriveStream(req, res, headOnly = false) {
     }
 }
 
+
+// Public video thumbnails are stored in Google Drive by the upload endpoint.
+// The HTML sends thumbnailFileId here (not the Firebase video record ID).
+async function handleDriveThumbnail(req, res, headOnly = false) {
+    let upstream = null;
+    try {
+        const fileId = String(req.params.fileId || "").trim();
+        if (!validFileId(fileId)) {
+            return res.status(400).send("Invalid Google Drive thumbnail file ID.");
+        }
+
+        const d = await getDrive();
+        const metadata = await d.files.get({
+            fileId,
+            fields: "id,name,mimeType,size,capabilities(canDownload)"
+        });
+        const meta = metadata.data || {};
+        const mimeType = String(meta.mimeType || "");
+        if (!mimeType.startsWith("image/")) {
+            return res.status(415).send("The requested Drive file is not an image.");
+        }
+        if (meta.capabilities?.canDownload === false) {
+            return res.status(403).send("Google Drive denied access to this thumbnail.");
+        }
+
+        const headers = {
+            "Content-Type": mimeType,
+            "Cache-Control": "public, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+            "Access-Control-Allow-Origin": "*"
+        };
+        const size = Number(meta.size || 0);
+        if (Number.isSafeInteger(size) && size > 0) {
+            headers["Content-Length"] = String(size);
+        }
+        if (headOnly) return res.status(200).set(headers).end();
+
+        const result = await d.files.get(
+            { fileId, alt: "media" },
+            { responseType: "stream" }
+        );
+        upstream = result.data;
+        if (req.aborted || res.destroyed) {
+            upstream.destroy();
+            return;
+        }
+        res.status(200).set(headers);
+        await pipelineAsync(upstream, res);
+    } catch (error) {
+        if (upstream && !upstream.destroyed) upstream.destroy();
+        if (req.aborted || res.destroyed) return;
+        const status = error.httpStatus || statusOf(error);
+        console.error("THUMBNAIL ERROR:", {
+            fileId: req.params.fileId,
+            status,
+            message: error.message
+        });
+        if (!res.headersSent) {
+            res.status(status === 404 ? 404 : status === 403 ? 403 : 502)
+                .send(status === 404 ? "Thumbnail not found in Google Drive." :
+                      status === 403 ? "Google Drive denied access to this thumbnail." :
+                      "Could not load the requested thumbnail.");
+        } else {
+            res.destroy();
+        }
+    }
+}
+
+app.get("/thumbnail/:fileId", (req, res) => handleDriveThumbnail(req, res, false));
+app.head("/thumbnail/:fileId", (req, res) => handleDriveThumbnail(req, res, true));
+
 app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
 app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
 
