@@ -443,7 +443,7 @@ app.get("/health", (req, res) => {
         liveStreamingEnabled: firebaseAdminReady,
         cors: "enabled",
         corsOrigin: "*",
-        viewCounting: "2-second client qualification; server-side 30-minute cooldown"
+        viewCounting: "2-second client qualification; server-side 5-minute per-viewer/video cooldown"
     });
 });
 
@@ -838,60 +838,28 @@ app.delete("/delete/:fileId", async (req, res) => {
 app.get(
     ["/thumbnail/:fileId", "/thumbnail/:fileId/"],
     async (req, res) => {
-        let upstream = null;
-
         try {
             const fileId = String(req.params.fileId || "").trim();
-
             if (!validFileId(fileId)) {
                 return res.status(400).send("Invalid thumbnail file ID.");
             }
 
             const d = await getDrive();
+            await d.files.get({ fileId, fields: "id" });
 
-            const meta = await d.files.get({
-                fileId,
-                fields: "id,mimeType"
-            });
-
-            // Serve image bytes from Google Drive, not through Render.
+            // Redirect directly to Google's thumbnail endpoint; do not proxy
+            // image bytes through the application server.
             res.set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400");
             return res.redirect(302,
                 `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w640`
             );
-
-            const result = await d.files.get(
-                { fileId, alt: "media" },
-                { responseType: "stream" }
-            );
-
-            upstream = result.data;
-
-            if (req.aborted || res.destroyed) {
-                upstream.destroy();
-                return;
-            }
-
-            res.status(200).set({
-                "Content-Type": meta.data.mimeType || "image/jpeg",
-                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
-                "X-Content-Type-Options": "nosniff"
-            });
-
-            await pipelineAsync(upstream, res);
         } catch (error) {
-            if (upstream && !upstream.destroyed) {
-                upstream.destroy();
-            }
-
             if (req.aborted || res.destroyed) return;
-
             console.error("THUMBNAIL ERROR:", error.message);
-
             if (!res.headersSent) {
                 res.status(statusOf(error) === 404 ? 404 : 502)
                     .send("Could not load thumbnail.");
-                                } else {
+            } else {
                 res.destroy();
             }
         }
@@ -1071,136 +1039,154 @@ async function getBearerUser(req) {
 
 // -------------------- SERVER-SIDE VIDEO VIEW COUNTING --------------------
 // The browser reports a qualifying watch after 2 seconds of real playback.
-// This endpoint, not client-side Firebase writes, owns the counter increment.
-// A Firebase transaction enforces one counted view per identity/video per 30m.
+// The server owns the counter. One identity can count once per video every
+// five minutes; Firebase transactions enforce this across server instances.
+const VIDEO_VIEW_COOLDOWN_MS = 5 * 60 * 1000;
+
 app.post("/views/:videoId", async (req, res) => {
+    let receiptRef = null;
+    let receiptTimestamp = null;
+
+    const releaseReceipt = async () => {
+        if (!receiptRef || !receiptTimestamp) return;
+        try {
+            // Only clear the receipt created by this request. Never erase a
+            // newer receipt written by another request.
+            await receiptRef.transaction(current =>
+                Number(current) === receiptTimestamp ? null : undefined
+            );
+        } catch (error) {
+            console.warn("Could not release view receipt:", error.message);
+        }
+    };
+
     try {
         if (!firebaseAdminReady) {
-            return res.status(503).json({ success:false, error:"View counting is not configured on this server." });
+            return res.status(503).json({
+                success: false,
+                error: "View counting is not configured on this server."
+            });
         }
+
         const videoId = String(req.params.videoId || "");
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(videoId)) {
-            return res.status(400).json({ success:false, error:"Invalid video ID." });
+            return res.status(400).json({ success: false, error: "Invalid video ID." });
         }
 
-        // The frontend sends text/plain to avoid a CORS OPTIONS preflight
-        // when opened from file:// (Origin: null). Parse its JSON text body
-        // and verify the Firebase ID token here, on the server.
+        // The frontend sends text/plain to avoid a CORS preflight when the
+        // page is opened from file://. Parse its JSON text body safely.
         let body = req.body;
         if (typeof body === "string") {
-            try { body = JSON.parse(body || "{}"); }
-            catch { body = {}; }
+            try {
+                body = JSON.parse(body || "{}");
+            } catch {
+                body = {};
+            }
         }
+        if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
 
         let user = null;
-        const idToken = String(body?.idToken || "").trim();
+        const idToken = String(body.idToken || "").trim();
         if (idToken) {
-            user = await firebaseAdmin.auth().verifyIdToken(idToken);
+            try {
+                user = await firebaseAdmin.auth().verifyIdToken(idToken);
+            } catch {
+                return res.status(401).json({ success: false, error: "Your sign-in session is invalid. Please sign in again." });
+            }
         } else if (req.headers.authorization) {
-            // Keep compatibility with older frontend versions.
-            user = await getBearerUser(req);
+            try {
+                user = await getBearerUser(req);
+            } catch (error) {
+                return res.status(401).json({ success: false, error: error.message || "Sign in is required." });
+            }
         }
 
         const db = firebaseAdmin.database();
         const videoRef = db.ref("videos").child(videoId);
         const videoSnap = await videoRef.get();
         if (!videoSnap.exists()) {
-            return res.status(404).json({ success:false, error:"Video not found." });
+            return res.status(404).json({ success: false, error: "Video not found." });
         }
         const video = videoSnap.val() || {};
         if (video.terminated || video.banned) {
-            return res.status(403).json({ success:false, error:"This video is unavailable." });
+            return res.status(403).json({ success: false, error: "This video is unavailable." });
         }
 
-        // Signed-in viewers use their UID. Signed-out viewers use a one-way
-        // hash of IP + user-agent; raw network identifiers are never stored.
-        const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
+        // Signed-in viewers are keyed by UID. Anonymous viewers are keyed by
+        // a one-way hash; raw IP addresses and user-agent strings are not saved.
+        const forwardedFor = String(req.headers["x-forwarded-for"] || "");
+        const ip = (forwardedFor || req.socket.remoteAddress || "unknown")
             .split(",")[0].trim();
-        const ua = String(req.headers["user-agent"] || "").slice(0, 300);
+        const userAgent = String(req.headers["user-agent"] || "").slice(0, 300);
         const identity = user
-            ? "u_" + user.uid
-            : "a_" + crypto.createHash("sha256").update(ip + "|" + ua).digest("hex");
-        const receiptKey = crypto.createHash("sha256").update(identity + "|" + videoId).digest("hex");
-        const receiptRef = db.ref("videoViewReceipts").child(receiptKey);
-        const now = Date.now();
-        let duplicate = false;
+            ? "u_" + String(user.uid)
+            : "a_" + crypto.createHash("sha256").update(ip + "|" + userAgent).digest("hex");
+        const receiptKey = crypto.createHash("sha256")
+            .update(identity + "|" + videoId)
+            .digest("hex");
 
+        receiptRef = db.ref("videoViewReceipts").child(receiptKey);
+        receiptTimestamp = Date.now();
+
+        // Do not set flags from inside a Firebase transaction callback: the
+        // SDK may rerun that callback during contention. The committed result
+        // alone determines whether this request acquired the cooldown receipt.
         const receiptResult = await receiptRef.transaction(previous => {
             const lastCountedAt = Number(previous || 0);
-            if (lastCountedAt > 0 && now - lastCountedAt < 30 * 60 * 1000) {
-                duplicate = true;
+            if (lastCountedAt > 0 && receiptTimestamp - lastCountedAt < VIDEO_VIEW_COOLDOWN_MS) {
                 return;
             }
-            return now;
+            return receiptTimestamp;
         });
 
-        if (duplicate || !receiptResult.committed) {
+        if (!receiptResult.committed) {
+            const latest = await videoRef.child("views").get();
             return res.set("Cache-Control", "no-store").json({
-                success:true, counted:false, reason:"cooldown", views:Number(video.views || 0)
+                success: true,
+                counted: false,
+                reason: "cooldown",
+                views: Math.max(0, Number(latest.val() || 0) || 0)
             });
         }
 
+        // Increment the parent record transactionally. This keeps concurrent
+        // viewers from overwriting each other's counts and prevents a deleted
+        // or unavailable video from being recreated by a child-node write.
         const countResult = await videoRef.transaction(current => {
             if (!current || current.terminated || current.banned) return;
-            const previousViews = Number(current.views || 0);
-            current.views = (Number.isFinite(previousViews) && previousViews >= 0
-                ? previousViews
-                : 0) + 1;
+            const oldViews = Number(current.views || 0);
+            current.views = (Number.isFinite(oldViews) && oldViews >= 0 ? oldViews : 0) + 1;
             return current;
         });
 
-        let countedViews = Number(countResult.snapshot.val()?.views || 0);
-
         if (!countResult.committed) {
-            // Re-check the record before reporting it unavailable. A failed
-            // transaction can also be a transient Firebase transaction abort;
-            // that must not be misreported to the viewer as a deleted video.
+            await releaseReceipt();
             const latestSnap = await videoRef.get();
             if (!latestSnap.exists()) {
-                await receiptRef.remove().catch(() => {});
-                return res.status(404).json({
-                    success:false,
-                    error:"Video not found."
-                });
+                return res.status(404).json({ success: false, error: "Video not found." });
             }
-
             const latestVideo = latestSnap.val() || {};
             if (latestVideo.terminated || latestVideo.banned) {
-                await receiptRef.remove().catch(() => {});
-                return res.status(403).json({
-                    success:false,
-                    error:"This video is unavailable."
-                });
+                return res.status(403).json({ success: false, error: "This video is unavailable." });
             }
-
-            // Retry the increment against the views child. This keeps the
-            // counter atomic while avoiding an unnecessary abort of the whole
-            // video-record transaction.
-            const viewsResult = await videoRef.child("views").transaction(value => {
-                const previousViews = Number(value || 0);
-                return (Number.isFinite(previousViews) && previousViews >= 0
-                    ? previousViews
-                    : 0) + 1;
+            return res.status(503).json({
+                success: false,
+                error: "The view counter is temporarily busy. Please try again."
             });
-
-            if (!viewsResult.committed) {
-                await receiptRef.remove().catch(() => {});
-                return res.status(503).json({
-                    success:false,
-                    error:"The view counter is temporarily busy. Please try again."
-                });
-            }
-
-            countedViews = Number(viewsResult.snapshot.val() || 0);
         }
 
-        res.set("Cache-Control", "no-store").json({
-            success:true, counted:true, views:countedViews
+        const countedViews = Number(countResult.snapshot.val()?.views || 0);
+        return res.set("Cache-Control", "no-store").json({
+            success: true,
+            counted: true,
+            views: countedViews
         });
     } catch (error) {
+        await releaseReceipt();
         console.error("VIDEO VIEW COUNT ERROR:", error.message || error);
-        res.status(error.message === "Sign in is required." ? 401 : 500).json({
-            success:false, error:error.message || "Could not count this video view."
+        return res.status(error.httpStatus || 500).json({
+            success: false,
+            error: error.message || "Could not count this video view."
         });
     }
 });
