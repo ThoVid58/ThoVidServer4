@@ -85,7 +85,6 @@ app.use((req, res, next) => {
     next();
 });
 
-app.use(express.text({ type: "text/plain", limit: "1mb" }));
 app.use(express.json({ limit: "1mb" }));
 
 const storage = multer.diskStorage({
@@ -441,9 +440,7 @@ app.get("/health", (req, res) => {
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
         liveStreamingEnabled: firebaseAdminReady,
-        cors: "enabled",
-        corsOrigin: "*",
-        viewCounting: "first playback counts at start; replays count on ended; no cooldown"
+        cors: "enabled"
     });
 });
 
@@ -838,28 +835,60 @@ app.delete("/delete/:fileId", async (req, res) => {
 app.get(
     ["/thumbnail/:fileId", "/thumbnail/:fileId/"],
     async (req, res) => {
+        let upstream = null;
+
         try {
             const fileId = String(req.params.fileId || "").trim();
+
             if (!validFileId(fileId)) {
                 return res.status(400).send("Invalid thumbnail file ID.");
             }
 
             const d = await getDrive();
-            await d.files.get({ fileId, fields: "id" });
 
-            // Redirect directly to Google's thumbnail endpoint; do not proxy
-            // image bytes through the application server.
+            const meta = await d.files.get({
+                fileId,
+                fields: "id,mimeType"
+            });
+
+            // Serve image bytes from Google Drive, not through Render.
             res.set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400");
             return res.redirect(302,
                 `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w640`
             );
+
+            const result = await d.files.get(
+                { fileId, alt: "media" },
+                { responseType: "stream" }
+            );
+
+            upstream = result.data;
+
+            if (req.aborted || res.destroyed) {
+                upstream.destroy();
+                return;
+            }
+
+            res.status(200).set({
+                "Content-Type": meta.data.mimeType || "image/jpeg",
+                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
+                "X-Content-Type-Options": "nosniff"
+            });
+
+            await pipelineAsync(upstream, res);
         } catch (error) {
+            if (upstream && !upstream.destroyed) {
+                upstream.destroy();
+            }
+
             if (req.aborted || res.destroyed) return;
+
             console.error("THUMBNAIL ERROR:", error.message);
+
             if (!res.headersSent) {
                 res.status(statusOf(error) === 404 ? 404 : 502)
                     .send("Could not load thumbnail.");
-            } else {
+                                } else {
                 res.destroy();
             }
         }
@@ -1013,77 +1042,6 @@ async function handleDriveStream(req, res, headOnly = false) {
     }
 }
 
-
-// Public video thumbnails are stored in Google Drive by the upload endpoint.
-// The HTML sends thumbnailFileId here (not the Firebase video record ID).
-async function handleDriveThumbnail(req, res, headOnly = false) {
-    let upstream = null;
-    try {
-        const fileId = String(req.params.fileId || "").trim();
-        if (!validFileId(fileId)) {
-            return res.status(400).send("Invalid Google Drive thumbnail file ID.");
-        }
-
-        const d = await getDrive();
-        const metadata = await d.files.get({
-            fileId,
-            fields: "id,name,mimeType,size,capabilities(canDownload)"
-        });
-        const meta = metadata.data || {};
-        const mimeType = String(meta.mimeType || "");
-        if (!mimeType.startsWith("image/")) {
-            return res.status(415).send("The requested Drive file is not an image.");
-        }
-        if (meta.capabilities?.canDownload === false) {
-            return res.status(403).send("Google Drive denied access to this thumbnail.");
-        }
-
-        const headers = {
-            "Content-Type": mimeType,
-            "Cache-Control": "public, max-age=3600",
-            "X-Content-Type-Options": "nosniff",
-            "Access-Control-Allow-Origin": "*"
-        };
-        const size = Number(meta.size || 0);
-        if (Number.isSafeInteger(size) && size > 0) {
-            headers["Content-Length"] = String(size);
-        }
-        if (headOnly) return res.status(200).set(headers).end();
-
-        const result = await d.files.get(
-            { fileId, alt: "media" },
-            { responseType: "stream" }
-        );
-        upstream = result.data;
-        if (req.aborted || res.destroyed) {
-            upstream.destroy();
-            return;
-        }
-        res.status(200).set(headers);
-        await pipelineAsync(upstream, res);
-    } catch (error) {
-        if (upstream && !upstream.destroyed) upstream.destroy();
-        if (req.aborted || res.destroyed) return;
-        const status = error.httpStatus || statusOf(error);
-        console.error("THUMBNAIL ERROR:", {
-            fileId: req.params.fileId,
-            status,
-            message: error.message
-        });
-        if (!res.headersSent) {
-            res.status(status === 404 ? 404 : status === 403 ? 403 : 502)
-                .send(status === 404 ? "Thumbnail not found in Google Drive." :
-                      status === 403 ? "Google Drive denied access to this thumbnail." :
-                      "Could not load the requested thumbnail.");
-        } else {
-            res.destroy();
-        }
-    }
-}
-
-app.get("/thumbnail/:fileId", (req, res) => handleDriveThumbnail(req, res, false));
-app.head("/thumbnail/:fileId", (req, res) => handleDriveThumbnail(req, res, true));
-
 app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
 app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
 
@@ -1106,305 +1064,6 @@ async function getBearerUser(req) {
     if (!match) throw new Error("Sign in is required.");
     return firebaseAdmin.auth().verifyIdToken(match[1]);
 }
-
-
-// -------------------- SERVER-SIDE VIDEO VIEW COUNTING --------------------
-// View rules:
-// 1. The first playback session for a viewer/video counts when playback starts.
-// 2. Later playback sessions count only when the browser reports the video ended.
-// 3. There is no time-based cooldown.
-// The frontend must POST { event: "start", playbackId, idToken } when a play
-// session starts, then POST { event: "ended", playbackId, idToken } on the
-// video's native "ended" event. Keep the returned playbackId for that session.
-app.post("/views/:videoId", async (req, res) => {
-    let receiptRef = null;
-    let claimedSessionId = null;
-    let eventType = "start";
-
-    const incrementVideoViews = async videoRef => {
-        const countResult = await videoRef.transaction(current => {
-            if (!current || current.terminated || current.banned) return;
-            const oldViews = Number(current.views || 0);
-            current.views =
-                (Number.isFinite(oldViews) && oldViews >= 0 ? oldViews : 0) + 1;
-            return current;
-        });
-
-        if (!countResult.committed) {
-            const latestSnap = await videoRef.get();
-            if (!latestSnap.exists()) {
-                const error = new Error("Video not found.");
-                error.httpStatus = 404;
-                throw error;
-            }
-            const latestVideo = latestSnap.val() || {};
-            if (latestVideo.terminated || latestVideo.banned) {
-                const error = new Error("This video is unavailable.");
-                error.httpStatus = 403;
-                throw error;
-            }
-            const error = new Error("The view counter is temporarily busy. Please try again.");
-            error.httpStatus = 503;
-            throw error;
-        }
-
-        return Math.max(0, Number(countResult.snapshot.val()?.views || 0) || 0);
-    };
-
-    try {
-        if (!firebaseAdminReady) {
-            return res.status(503).json({
-                success: false,
-                error: "View counting is not configured on this server."
-            });
-        }
-
-        const videoId = String(req.params.videoId || "");
-        if (!/^[A-Za-z0-9_-]{1,128}$/.test(videoId)) {
-            return res.status(400).json({ success: false, error: "Invalid video ID." });
-        }
-
-        // The frontend sends text/plain to avoid a CORS preflight from file://.
-        let body = req.body;
-        if (typeof body === "string") {
-            try {
-                body = JSON.parse(body || "{}");
-            } catch {
-                body = {};
-            }
-        }
-        if (!body || typeof body !== "object" || Array.isArray(body)) body = {};
-
-        let user = null;
-        const idToken = String(body.idToken || "").trim();
-        if (idToken) {
-            try {
-                user = await firebaseAdmin.auth().verifyIdToken(idToken);
-            } catch {
-                return res.status(401).json({
-                    success: false,
-                    error: "Your sign-in session is invalid. Please sign in again."
-                });
-            }
-        } else if (req.headers.authorization) {
-            try {
-                user = await getBearerUser(req);
-            } catch (error) {
-                return res.status(401).json({
-                    success: false,
-                    error: error.message || "Sign in is required."
-                });
-            }
-        }
-
-        eventType = String(body.event || "start").toLowerCase();
-        if (!["start", "ended", "complete"].includes(eventType)) {
-            return res.status(400).json({
-                success: false,
-                error: "Invalid view event. Use 'start' or 'ended'."
-            });
-        }
-        if (eventType === "complete") eventType = "ended";
-
-        const playbackId = String(body.playbackId || "").trim();
-        if (!/^[A-Za-z0-9_-]{8,100}$/.test(playbackId)) {
-            return res.status(400).json({
-                success: false,
-                error: "A valid playbackId is required for view counting."
-            });
-        }
-
-        const db = firebaseAdmin.database();
-        const videoRef = db.ref("videos").child(videoId);
-        const videoSnap = await videoRef.get();
-        if (!videoSnap.exists()) {
-            return res.status(404).json({ success: false, error: "Video not found." });
-        }
-        const video = videoSnap.val() || {};
-        if (video.terminated || video.banned) {
-            return res.status(403).json({
-                success: false,
-                error: "This video is unavailable."
-            });
-        }
-
-        // Signed-in viewers use their UID. Anonymous viewers use a one-way hash;
-        // raw IP addresses and user-agent strings are never stored.
-        const forwardedFor = String(req.headers["x-forwarded-for"] || "");
-        const ip = (forwardedFor || req.socket.remoteAddress || "unknown")
-            .split(",")[0].trim();
-        const userAgent = String(req.headers["user-agent"] || "").slice(0, 300);
-        const identity = user
-            ? "u_" + String(user.uid)
-            : "a_" + crypto.createHash("sha256")
-                .update(ip + "|" + userAgent)
-                .digest("hex");
-
-        const receiptKey = crypto.createHash("sha256")
-            .update(identity + "|" + videoId)
-            .digest("hex");
-
-        receiptRef = db.ref("videoViewReceipts").child(receiptKey);
-
-        // Older server versions stored a timestamp here. Any such receipt means
-        // the viewer already received their initial start view; it is not a cooldown.
-        const readState = value => {
-            if (value && typeof value === "object") return value;
-            return {
-                initialCounted: Number(value || 0) > 0,
-                activeSession: null,
-                activeSessionCountsAtStart: false
-            };
-        };
-
-        if (eventType === "start") {
-            const startResult = await receiptRef.transaction(previous => {
-                const state = readState(previous);
-
-                // A repeated request for the same playback session is idempotent.
-                if (state.activeSession === playbackId) return;
-
-                const firstPlayback = state.initialCounted !== true;
-                return {
-                    ...state,
-                    initialCounted: true,
-                    activeSession: playbackId,
-                    activeSessionCountsAtStart: firstPlayback,
-                    activeSessionStartedAt: Date.now()
-                };
-            });
-
-            if (!startResult.committed) {
-                const current = readState(startResult.snapshot.val());
-                const latest = await videoRef.child("views").get();
-                return res.set("Cache-Control", "no-store").json({
-                    success: true,
-                    counted: false,
-                    reason: "session_already_started",
-                    playbackId,
-                    views: Math.max(0, Number(latest.val() || 0) || 0)
-                });
-            }
-
-            const state = readState(startResult.snapshot.val());
-            const firstPlayback = state.activeSessionCountsAtStart === true;
-
-            if (firstPlayback) {
-                try {
-                    const views = await incrementVideoViews(videoRef);
-                    return res.set("Cache-Control", "no-store").json({
-                        success: true,
-                        counted: true,
-                        reason: "first_playback_started",
-                        playbackId,
-                        views
-                    });
-                } catch (error) {
-                    // Let the client retry the first-start event if incrementing failed.
-                    await receiptRef.transaction(current => {
-                        const latest = readState(current);
-                        if (latest.activeSession !== playbackId) return;
-                        return {
-                            ...latest,
-                            initialCounted: false,
-                            activeSession: null,
-                            activeSessionCountsAtStart: false,
-                            activeSessionStartedAt: null
-                        };
-                    });
-                    throw error;
-                }
-            }
-
-            const latest = await videoRef.child("views").get();
-            return res.set("Cache-Control", "no-store").json({
-                success: true,
-                counted: false,
-                reason: "replay_waiting_for_completion",
-                playbackId,
-                views: Math.max(0, Number(latest.val() || 0) || 0)
-            });
-        }
-
-        // Only a replay session that was started by this viewer can count on ended.
-        const endResult = await receiptRef.transaction(previous => {
-            const state = readState(previous);
-            if (state.activeSession !== playbackId) return;
-
-            const isReplay = state.activeSessionCountsAtStart !== true;
-            return {
-                ...state,
-                activeSession: null,
-                activeSessionCountsAtStart: false,
-                activeSessionStartedAt: null,
-                lastCompletedSession: playbackId,
-                completedReplayPending: isReplay ? playbackId : null
-            };
-        });
-
-        if (!endResult.committed) {
-            const latest = await videoRef.child("views").get();
-            return res.set("Cache-Control", "no-store").json({
-                success: true,
-                counted: false,
-                reason: "session_not_active_or_already_completed",
-                playbackId,
-                views: Math.max(0, Number(latest.val() || 0) || 0)
-            });
-        }
-
-        const endedState = readState(endResult.snapshot.val());
-        const replayCompleted = endedState.completedReplayPending === playbackId;
-
-        if (!replayCompleted) {
-            const latest = await videoRef.child("views").get();
-            return res.set("Cache-Control", "no-store").json({
-                success: true,
-                counted: false,
-                reason: "first_playback_already_counted",
-                playbackId,
-                views: Math.max(0, Number(latest.val() || 0) || 0)
-            });
-        }
-
-        try {
-            const views = await incrementVideoViews(videoRef);
-            await receiptRef.transaction(current => {
-                const state = readState(current);
-                if (state.completedReplayPending !== playbackId) return;
-                return { ...state, completedReplayPending: null };
-            });
-
-            return res.set("Cache-Control", "no-store").json({
-                success: true,
-                counted: true,
-                reason: "replay_completed",
-                playbackId,
-                views
-            });
-        } catch (error) {
-            // Restore this replay session so a retry can finish the count.
-            await receiptRef.transaction(current => {
-                const state = readState(current);
-                if (state.completedReplayPending !== playbackId) return;
-                return {
-                    ...state,
-                    activeSession: playbackId,
-                    activeSessionCountsAtStart: false,
-                    activeSessionStartedAt: Date.now(),
-                    completedReplayPending: null
-                };
-            });
-            throw error;
-        }
-    } catch (error) {
-        console.error("VIDEO VIEW COUNT ERROR:", error.message || error);
-        return res.status(error.httpStatus || 500).json({
-            success: false,
-            error: error.message || "Could not count this video view."
-        });
-    }
-});
 
 // Account deletion is a two-stage, owner-authenticated operation.
 // Each upload server deletes ONLY its own Drive files. A database marker ensures
