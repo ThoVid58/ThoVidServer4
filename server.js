@@ -443,7 +443,7 @@ app.get("/health", (req, res) => {
         liveStreamingEnabled: firebaseAdminReady,
         cors: "enabled",
         corsOrigin: "*",
-        viewCounting: "2-second client qualification; server-side 5-minute per-viewer/video cooldown"
+        viewCounting: "first playback counts at start; replays count on ended; no cooldown"
     });
 });
 
@@ -1038,26 +1038,46 @@ async function getBearerUser(req) {
 
 
 // -------------------- SERVER-SIDE VIDEO VIEW COUNTING --------------------
-// The browser reports a qualifying watch after 2 seconds of real playback.
-// The server owns the counter. One identity can count once per video every
-// five minutes; Firebase transactions enforce this across server instances.
-const VIDEO_VIEW_COOLDOWN_MS = 5 * 60 * 1000;
-
+// View rules:
+// 1. The first playback session for a viewer/video counts when playback starts.
+// 2. Later playback sessions count only when the browser reports the video ended.
+// 3. There is no time-based cooldown.
+// The frontend must POST { event: "start", playbackId, idToken } when a play
+// session starts, then POST { event: "ended", playbackId, idToken } on the
+// video's native "ended" event. Keep the returned playbackId for that session.
 app.post("/views/:videoId", async (req, res) => {
     let receiptRef = null;
-    let receiptTimestamp = null;
+    let claimedSessionId = null;
+    let eventType = "start";
 
-    const releaseReceipt = async () => {
-        if (!receiptRef || !receiptTimestamp) return;
-        try {
-            // Only clear the receipt created by this request. Never erase a
-            // newer receipt written by another request.
-            await receiptRef.transaction(current =>
-                Number(current) === receiptTimestamp ? null : undefined
-            );
-        } catch (error) {
-            console.warn("Could not release view receipt:", error.message);
+    const incrementVideoViews = async videoRef => {
+        const countResult = await videoRef.transaction(current => {
+            if (!current || current.terminated || current.banned) return;
+            const oldViews = Number(current.views || 0);
+            current.views =
+                (Number.isFinite(oldViews) && oldViews >= 0 ? oldViews : 0) + 1;
+            return current;
+        });
+
+        if (!countResult.committed) {
+            const latestSnap = await videoRef.get();
+            if (!latestSnap.exists()) {
+                const error = new Error("Video not found.");
+                error.httpStatus = 404;
+                throw error;
+            }
+            const latestVideo = latestSnap.val() || {};
+            if (latestVideo.terminated || latestVideo.banned) {
+                const error = new Error("This video is unavailable.");
+                error.httpStatus = 403;
+                throw error;
+            }
+            const error = new Error("The view counter is temporarily busy. Please try again.");
+            error.httpStatus = 503;
+            throw error;
         }
+
+        return Math.max(0, Number(countResult.snapshot.val()?.views || 0) || 0);
     };
 
     try {
@@ -1073,8 +1093,7 @@ app.post("/views/:videoId", async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid video ID." });
         }
 
-        // The frontend sends text/plain to avoid a CORS preflight when the
-        // page is opened from file://. Parse its JSON text body safely.
+        // The frontend sends text/plain to avoid a CORS preflight from file://.
         let body = req.body;
         if (typeof body === "string") {
             try {
@@ -1091,14 +1110,37 @@ app.post("/views/:videoId", async (req, res) => {
             try {
                 user = await firebaseAdmin.auth().verifyIdToken(idToken);
             } catch {
-                return res.status(401).json({ success: false, error: "Your sign-in session is invalid. Please sign in again." });
+                return res.status(401).json({
+                    success: false,
+                    error: "Your sign-in session is invalid. Please sign in again."
+                });
             }
         } else if (req.headers.authorization) {
             try {
                 user = await getBearerUser(req);
             } catch (error) {
-                return res.status(401).json({ success: false, error: error.message || "Sign in is required." });
+                return res.status(401).json({
+                    success: false,
+                    error: error.message || "Sign in is required."
+                });
             }
+        }
+
+        eventType = String(body.event || "start").toLowerCase();
+        if (!["start", "ended", "complete"].includes(eventType)) {
+            return res.status(400).json({
+                success: false,
+                error: "Invalid view event. Use 'start' or 'ended'."
+            });
+        }
+        if (eventType === "complete") eventType = "ended";
+
+        const playbackId = String(body.playbackId || "").trim();
+        if (!/^[A-Za-z0-9_-]{8,100}$/.test(playbackId)) {
+            return res.status(400).json({
+                success: false,
+                error: "A valid playbackId is required for view counting."
+            });
         }
 
         const db = firebaseAdmin.database();
@@ -1109,80 +1151,182 @@ app.post("/views/:videoId", async (req, res) => {
         }
         const video = videoSnap.val() || {};
         if (video.terminated || video.banned) {
-            return res.status(403).json({ success: false, error: "This video is unavailable." });
+            return res.status(403).json({
+                success: false,
+                error: "This video is unavailable."
+            });
         }
 
-        // Signed-in viewers are keyed by UID. Anonymous viewers are keyed by
-        // a one-way hash; raw IP addresses and user-agent strings are not saved.
+        // Signed-in viewers use their UID. Anonymous viewers use a one-way hash;
+        // raw IP addresses and user-agent strings are never stored.
         const forwardedFor = String(req.headers["x-forwarded-for"] || "");
         const ip = (forwardedFor || req.socket.remoteAddress || "unknown")
             .split(",")[0].trim();
         const userAgent = String(req.headers["user-agent"] || "").slice(0, 300);
         const identity = user
             ? "u_" + String(user.uid)
-            : "a_" + crypto.createHash("sha256").update(ip + "|" + userAgent).digest("hex");
+            : "a_" + crypto.createHash("sha256")
+                .update(ip + "|" + userAgent)
+                .digest("hex");
+
         const receiptKey = crypto.createHash("sha256")
             .update(identity + "|" + videoId)
             .digest("hex");
 
         receiptRef = db.ref("videoViewReceipts").child(receiptKey);
-        receiptTimestamp = Date.now();
 
-        // Do not set flags from inside a Firebase transaction callback: the
-        // SDK may rerun that callback during contention. The committed result
-        // alone determines whether this request acquired the cooldown receipt.
-        const receiptResult = await receiptRef.transaction(previous => {
-            const lastCountedAt = Number(previous || 0);
-            if (lastCountedAt > 0 && receiptTimestamp - lastCountedAt < VIDEO_VIEW_COOLDOWN_MS) {
-                return;
+        // Older server versions stored a timestamp here. Any such receipt means
+        // the viewer already received their initial start view; it is not a cooldown.
+        const readState = value => {
+            if (value && typeof value === "object") return value;
+            return {
+                initialCounted: Number(value || 0) > 0,
+                activeSession: null,
+                activeSessionCountsAtStart: false
+            };
+        };
+
+        if (eventType === "start") {
+            const startResult = await receiptRef.transaction(previous => {
+                const state = readState(previous);
+
+                // A repeated request for the same playback session is idempotent.
+                if (state.activeSession === playbackId) return;
+
+                const firstPlayback = state.initialCounted !== true;
+                return {
+                    ...state,
+                    initialCounted: true,
+                    activeSession: playbackId,
+                    activeSessionCountsAtStart: firstPlayback,
+                    activeSessionStartedAt: Date.now()
+                };
+            });
+
+            if (!startResult.committed) {
+                const current = readState(startResult.snapshot.val());
+                const latest = await videoRef.child("views").get();
+                return res.set("Cache-Control", "no-store").json({
+                    success: true,
+                    counted: false,
+                    reason: "session_already_started",
+                    playbackId,
+                    views: Math.max(0, Number(latest.val() || 0) || 0)
+                });
             }
-            return receiptTimestamp;
-        });
 
-        if (!receiptResult.committed) {
+            const state = readState(startResult.snapshot.val());
+            const firstPlayback = state.activeSessionCountsAtStart === true;
+
+            if (firstPlayback) {
+                try {
+                    const views = await incrementVideoViews(videoRef);
+                    return res.set("Cache-Control", "no-store").json({
+                        success: true,
+                        counted: true,
+                        reason: "first_playback_started",
+                        playbackId,
+                        views
+                    });
+                } catch (error) {
+                    // Let the client retry the first-start event if incrementing failed.
+                    await receiptRef.transaction(current => {
+                        const latest = readState(current);
+                        if (latest.activeSession !== playbackId) return;
+                        return {
+                            ...latest,
+                            initialCounted: false,
+                            activeSession: null,
+                            activeSessionCountsAtStart: false,
+                            activeSessionStartedAt: null
+                        };
+                    });
+                    throw error;
+                }
+            }
+
             const latest = await videoRef.child("views").get();
             return res.set("Cache-Control", "no-store").json({
                 success: true,
                 counted: false,
-                reason: "cooldown",
+                reason: "replay_waiting_for_completion",
+                playbackId,
                 views: Math.max(0, Number(latest.val() || 0) || 0)
             });
         }
 
-        // Increment the parent record transactionally. This keeps concurrent
-        // viewers from overwriting each other's counts and prevents a deleted
-        // or unavailable video from being recreated by a child-node write.
-        const countResult = await videoRef.transaction(current => {
-            if (!current || current.terminated || current.banned) return;
-            const oldViews = Number(current.views || 0);
-            current.views = (Number.isFinite(oldViews) && oldViews >= 0 ? oldViews : 0) + 1;
-            return current;
+        // Only a replay session that was started by this viewer can count on ended.
+        const endResult = await receiptRef.transaction(previous => {
+            const state = readState(previous);
+            if (state.activeSession !== playbackId) return;
+
+            const isReplay = state.activeSessionCountsAtStart !== true;
+            return {
+                ...state,
+                activeSession: null,
+                activeSessionCountsAtStart: false,
+                activeSessionStartedAt: null,
+                lastCompletedSession: playbackId,
+                completedReplayPending: isReplay ? playbackId : null
+            };
         });
 
-        if (!countResult.committed) {
-            await releaseReceipt();
-            const latestSnap = await videoRef.get();
-            if (!latestSnap.exists()) {
-                return res.status(404).json({ success: false, error: "Video not found." });
-            }
-            const latestVideo = latestSnap.val() || {};
-            if (latestVideo.terminated || latestVideo.banned) {
-                return res.status(403).json({ success: false, error: "This video is unavailable." });
-            }
-            return res.status(503).json({
-                success: false,
-                error: "The view counter is temporarily busy. Please try again."
+        if (!endResult.committed) {
+            const latest = await videoRef.child("views").get();
+            return res.set("Cache-Control", "no-store").json({
+                success: true,
+                counted: false,
+                reason: "session_not_active_or_already_completed",
+                playbackId,
+                views: Math.max(0, Number(latest.val() || 0) || 0)
             });
         }
 
-        const countedViews = Number(countResult.snapshot.val()?.views || 0);
-        return res.set("Cache-Control", "no-store").json({
-            success: true,
-            counted: true,
-            views: countedViews
-        });
+        const endedState = readState(endResult.snapshot.val());
+        const replayCompleted = endedState.completedReplayPending === playbackId;
+
+        if (!replayCompleted) {
+            const latest = await videoRef.child("views").get();
+            return res.set("Cache-Control", "no-store").json({
+                success: true,
+                counted: false,
+                reason: "first_playback_already_counted",
+                playbackId,
+                views: Math.max(0, Number(latest.val() || 0) || 0)
+            });
+        }
+
+        try {
+            const views = await incrementVideoViews(videoRef);
+            await receiptRef.transaction(current => {
+                const state = readState(current);
+                if (state.completedReplayPending !== playbackId) return;
+                return { ...state, completedReplayPending: null };
+            });
+
+            return res.set("Cache-Control", "no-store").json({
+                success: true,
+                counted: true,
+                reason: "replay_completed",
+                playbackId,
+                views
+            });
+        } catch (error) {
+            // Restore this replay session so a retry can finish the count.
+            await receiptRef.transaction(current => {
+                const state = readState(current);
+                if (state.completedReplayPending !== playbackId) return;
+                return {
+                    ...state,
+                    activeSession: playbackId,
+                    activeSessionCountsAtStart: false,
+                    activeSessionStartedAt: Date.now(),
+                    completedReplayPending: null
+                };
+            });
+            throw error;
+        }
     } catch (error) {
-        await releaseReceipt();
         console.error("VIDEO VIEW COUNT ERROR:", error.message || error);
         return res.status(error.httpStatus || 500).json({
             success: false,
