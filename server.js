@@ -1,5 +1,4 @@
 const express = require("express");
-const cors = require("cors");
 const multer = require("multer");
 const fs = require("fs");
 const path = require("path");
@@ -856,26 +855,6 @@ app.get(
             return res.redirect(302,
                 `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w640`
             );
-
-            const result = await d.files.get(
-                { fileId, alt: "media" },
-                { responseType: "stream" }
-            );
-
-            upstream = result.data;
-
-            if (req.aborted || res.destroyed) {
-                upstream.destroy();
-                return;
-            }
-
-            res.status(200).set({
-                "Content-Type": meta.data.mimeType || "image/jpeg",
-                "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
-                "X-Content-Type-Options": "nosniff"
-            });
-
-            await pipelineAsync(upstream, res);
         } catch (error) {
             if (upstream && !upstream.destroyed) {
                 upstream.destroy();
