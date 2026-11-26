@@ -659,12 +659,15 @@ async function isAuthorizedMediaDeleter(user) {
 async function verifyOwnedVideoFile(req, fileId) {
     const user = await getBearerUser(req);
     const snap = await firebaseAdmin.database().ref("videos").get();
+    // The active server may clean up a video originally uploaded through an
+    // offline Render host. Ownership is verified against the Firebase video record;
+    // Drive deletion is performed with this server's configured Drive credentials.
     const entry = Object.entries(snap.val() || {}).find(([, v]) =>
-        v && String(v.driveFileId || "") === fileId && hostedByThisServer(v, req)
+        v && String(v.driveFileId || "") === fileId
     );
 
     if (!entry) {
-        const error = new Error("Video not found on this server.");
+        const error = new Error("Video record not found.");
         error.httpStatus = 404;
         throw error;
     }
@@ -1091,6 +1094,211 @@ async function removeOwnedDriveVideo(d, video) {
     }
 }
 
+// Moderator-only permanent removal for a terminated ThoVid account.
+// This runs on the currently active server and cleans media from any historical
+// upload host, provided this server is configured with the same Google Drive account.
+app.post("/moderation/delete-terminated-account", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) {
+            return res.status(503).json({success:false,error:"Firebase Admin is not configured on this server."});
+        }
+
+        const moderator = await getBearerUser(req);
+        if (!(await isAuthorizedMediaDeleter(moderator))) {
+            return res.status(403).json({success:false,error:"Moderator access required."});
+        }
+
+        const channelId = String(req.body?.channelId || "").trim();
+        if (!channelId || channelId.includes("/") || channelId.includes(".")) {
+            return res.status(400).json({success:false,error:"Invalid terminated channel ID."});
+        }
+
+        const db = firebaseAdmin.database();
+        const [targetSnap,channelsSnap,videosSnap,reportsSnap,liveSnap,activeLiveSnap,liveChatsSnap,commentsSnap,channelLikesSnap] =
+            await Promise.all([
+                db.ref("channels").child(channelId).get(),
+                db.ref("channels").get(),
+                db.ref("videos").get(),
+                db.ref("videoReports").get(),
+                db.ref("liveStreams").get(),
+                db.ref("activeLiveStreams").get(),
+                db.ref("liveChats").get(),
+                db.ref("videoComments").get(),
+                db.ref("channelLikes").get()
+            ]);
+
+        if (!targetSnap.exists()) {
+            return res.status(404).json({success:false,error:"Terminated channel was not found. It may already have been deleted."});
+        }
+        const targetChannel = targetSnap.val() || {};
+        if (targetChannel.terminated !== true) {
+            return res.status(409).json({success:false,error:"Only terminated channels can be permanently deleted."});
+        }
+
+        const ownerUid = String(targetChannel.ownerId || "");
+        if (!ownerUid) {
+            return res.status(409).json({success:false,error:"The terminated channel has no owner UID; deletion was stopped."});
+        }
+
+        let targetAuthUser = null;
+        try {
+            targetAuthUser = await firebaseAdmin.auth().getUser(ownerUid);
+        } catch (authLookupError) {
+            if (authLookupError.code !== "auth/user-not-found") throw authLookupError;
+        }
+        if (String(targetAuthUser?.email || "").toLowerCase() === "thomaxthan4@gmail.com") {
+            return res.status(403).json({success:false,error:"The primary ThoVid administrator account is protected from moderator deletion."});
+        }
+
+        const channels = channelsSnap.val() || {};
+        const videos = videosSnap.val() || {};
+        const reports = reportsSnap.val() || {};
+        const liveStreams = liveSnap.val() || {};
+        const activeLiveStreams = activeLiveSnap.val() || {};
+        const allComments = commentsSnap.val() || {};
+        const channelLikes = channelLikesSnap.val() || {};
+
+        const ownedChannelIds = new Set(
+            Object.entries(channels)
+                .filter(([id,c]) => c && c.ownerId === ownerUid)
+                .map(([id]) => id)
+        );
+        ownedChannelIds.add(channelId);
+
+        const ownedVideos = Object.entries(videos).filter(([id,v]) =>
+            v && (v.ownerId === ownerUid || ownedChannelIds.has(String(v.channelId || "")))
+        );
+        const ownedVideoIds = new Set(ownedVideos.map(([id]) => id));
+
+        // Remove this user's likes/dislikes from videos owned by other creators.
+        // Keep the public counters consistent with the removed reaction records.
+        for (const [videoId,video] of Object.entries(videos)) {
+            if (!video || ownedVideoIds.has(videoId)) continue;
+            for (const [mapName,countName] of [["likedBy","likes"],["dislikedBy","dislikes"]]) {
+                const reactionMap = video[mapName];
+                if (reactionMap && Object.prototype.hasOwnProperty.call(reactionMap,ownerUid)) {
+                    updates["videos/"+videoId+"/"+mapName+"/"+ownerUid] = null;
+                    updates["videos/"+videoId+"/"+countName] = Math.max(0,Number(video[countName] || 0)-1);
+                }
+            }
+        }
+
+        // Delete all media first. If Drive access or deletion fails, keep the
+        // Firebase records and Authentication account so the operation can be retried.
+        for (const [videoId,video] of ownedVideos) {
+            if (video.driveFileId) await deleteDriveAssetsForVideo(video);
+        }
+
+        const ownedLiveIds = new Set();
+        for (const [id,session] of Object.entries(liveStreams)) {
+            if (session?.ownerId === ownerUid) ownedLiveIds.add(id);
+        }
+        for (const [id,session] of Object.entries(activeLiveStreams)) {
+            if (session?.ownerId === ownerUid) ownedLiveIds.add(id);
+        }
+
+        const updates = {};
+        for (const id of ownedChannelIds) {
+            updates["channels/"+id] = null;
+            updates["communityPosts/"+id] = null;
+            updates["channelLikes/"+id] = null;
+        }
+        // Remove this user's channel likes elsewhere and keep channel like totals in sync.
+        for (const [likedChannelId,likers] of Object.entries(channelLikes)) {
+            if (ownedChannelIds.has(likedChannelId) || !likers || !Object.prototype.hasOwnProperty.call(likers,ownerUid)) continue;
+            updates["channelLikes/"+likedChannelId+"/"+ownerUid] = null;
+            const channel = channels[likedChannelId];
+            if (channel) {
+                updates["channels/"+likedChannelId+"/likes"] = Math.max(0,Number(channel.likes || 0)-1);
+            }
+        }
+        for (const [videoId] of ownedVideos) {
+            updates["videos/"+videoId] = null;
+            updates["videoComments/"+videoId] = null;
+            updates["aiScanStatus/"+videoId] = null;
+        }
+
+        // Remove this user's comments/replies from videos belonging to other creators.
+        for (const [videoId,videoComments] of Object.entries(allComments)) {
+            if (ownedVideoIds.has(videoId) || !videoComments || typeof videoComments !== "object") continue;
+            for (const [commentId,comment] of Object.entries(videoComments)) {
+                if (!comment || typeof comment !== "object") continue;
+                if (comment.uid === ownerUid) {
+                    updates["videoComments/"+videoId+"/"+commentId] = null;
+                    continue;
+                }
+                for (const [replyId,reply] of Object.entries(comment.replies || {})) {
+                    if (reply?.uid === ownerUid) {
+                        updates["videoComments/"+videoId+"/"+commentId+"/replies/"+replyId] = null;
+                    }
+                }
+            }
+        }
+
+        for (const [reportId,report] of Object.entries(reports)) {
+            if (ownedVideoIds.has(String(report?.videoId || "")) ||
+                report?.uid === ownerUid || report?.userId === ownerUid ||
+                report?.reporterUid === ownerUid) {
+                updates["videoReports/"+reportId] = null;
+            }
+        }
+
+        for (const id of ownedLiveIds) {
+            updates["liveStreams/"+id] = null;
+            updates["activeLiveStreams/"+id] = null;
+            updates["liveChats/"+id] = null;
+            const room = liveRooms.get(id);
+            if (room) {
+                if (room.publisher?.ws) try { room.publisher.ws.close(); } catch {}
+                for (const viewer of room.viewers.values()) try { viewer.ws.close(); } catch {}
+                liveRooms.delete(id);
+            }
+        }
+
+        // Remove this user's messages from any remaining live-chat rooms.
+        for (const [streamId,messages] of Object.entries(liveChatsSnap.val() || {})) {
+            if (ownedLiveIds.has(streamId) || !messages || typeof messages !== "object") continue;
+            for (const [messageId,message] of Object.entries(messages)) {
+                if (message?.uid === ownerUid) {
+                    updates["liveChats/"+streamId+"/"+messageId] = null;
+                }
+            }
+        }
+
+        updates["users/"+ownerUid] = null;
+        updates["moderationBans/"+ownerUid] = null;
+        updates["moderators/"+ownerUid] = null;
+        updates["drafts/"+ownerUid] = null;
+        updates["accountDeletionProgress/"+ownerUid] = null;
+
+        // Delete Auth before the final DB update. If the DB update fails, the
+        // still-present terminated channel lets a moderator safely retry.
+        try {
+            await firebaseAdmin.auth().deleteUser(ownerUid);
+        } catch (authDeleteError) {
+            if (authDeleteError.code !== "auth/user-not-found") throw authDeleteError;
+        }
+
+        await db.ref().update(updates);
+
+        res.set("Cache-Control","no-store").json({
+            success:true,
+            deleted:true,
+            deletedUid:ownerUid,
+            deletedChannels:ownedChannelIds.size,
+            deletedVideos:ownedVideos.length,
+            deletedLiveStreams:ownedLiveIds.size,
+            firebaseAuthDeleted:true
+        });
+    } catch (error) {
+        console.error("MODERATOR ACCOUNT DELETE ERROR:",error);
+        res.status(error.httpStatus || 500).json({
+            success:false,
+            error:error.message || "Could not delete the terminated account."
+        });
+    }
+});
+
 app.post("/account/delete-media", async (req,res) => {
     try {
         if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
@@ -1099,13 +1307,12 @@ app.post("/account/delete-media", async (req,res) => {
         const db = firebaseAdmin.database();
         const snap = await db.ref("videos").get();
         const ownVideos = Object.entries(snap.val() || {}).filter(([,v]) =>
-            v?.ownerId === user.uid && v?.driveFileId && hostedByThisServer(v,req));
-        const d = ownVideos.length ? await getDrive() : null;
+            v?.ownerId === user.uid && v?.driveFileId);
         let removed = 0;
         for (const [id,v] of ownVideos) {
             const marker = db.ref("accountDeletionProgress").child(user.uid).child("files").child(id);
             if ((await marker.get()).val() === true) continue;
-            await removeOwnedDriveVideo(d,v);
+            await deleteDriveAssetsForVideo(v);
             await marker.set(true);
             removed++;
         }
