@@ -1028,6 +1028,160 @@ app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
 app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
 
 
+
+// -------------------- THOVID PREMIUM / MANUAL 30-DAY GRANTS --------------------
+// Premium is granted only by this authenticated server route. Every grant expires
+// exactly 30 days after activation; Firebase Admin SDK writes the entitlement.
+const PREMIUM_ADMIN_EMAIL = "thomaxthan4@gmail.com";
+const PREMIUM_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
+
+app.get("/premium/config", (req, res) => {
+    res.set("Cache-Control", "no-store").json({
+        configured: true,
+        paymentMethod: "manual",
+        prices: { weekly: "$1.25/week", monthly: "$5.00/month" },
+        grantDurationDays: 30
+    });
+});
+
+app.get("/premium/status", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        const ref = firebaseAdmin.database().ref(`premiumEntitlements/${user.uid}`);
+        let record = (await ref.get()).val() || { active: false, status: "INACTIVE" };
+        const expiresAt = Number(record.expiresAt || 0);
+        if (record.active === true && (!expiresAt || expiresAt <= Date.now())) {
+            record = { ...record, active: false, status: "EXPIRED", expiredAt: expiresAt || Date.now(), updatedAt: Date.now() };
+            await ref.set(record);
+        }
+        const active = record.active === true && Number(record.expiresAt || 0) > Date.now();
+        res.set("Cache-Control", "no-store").json({
+            success: true,
+            premium: { ...record, active, status: active ? "ACTIVE" : (record.status || "INACTIVE") }
+        });
+    } catch (error) {
+        console.error("PREMIUM STATUS ERROR:", error.message);
+        res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
+            .json({ success: false, error: error.message || "Could not load Premium status." });
+    }
+});
+
+app.post("/premium/admin-grant", async (req, res) => {
+    try {
+        const admin = await getBearerUser(req);
+        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
+            return res.status(403).json({ success: false, error: "ThoVid administrator access required." });
+        }
+        if (!firebaseAdminReady) return res.status(503).json({ success: false, error: "Firebase Admin is not configured." });
+        const target = String(req.body?.target || "").trim();
+        if (!target || target.length > 200) return res.status(400).json({ success: false, error: "Enter an account email or channel ID/username." });
+        const db = firebaseAdmin.database();
+        let uid = "";
+        if (target.includes("@")) {
+            const authUser = await firebaseAdmin.auth().getUserByEmail(target).catch(() => null);
+            uid = authUser?.uid || "";
+            if (!uid) {
+                const usersSnap = await db.ref("users").get();
+                for (const [key, value] of Object.entries(usersSnap.val() || {})) {
+                    if (String(value?.email || "").toLowerCase() === target.toLowerCase()) { uid = key; break; }
+                }
+            }
+        } else {
+            const channelsSnap = await db.ref("channels").get();
+            const wanted = target.replace(/^@/, "").toLowerCase();
+            for (const [channelId, channel] of Object.entries(channelsSnap.val() || {})) {
+                if (channel && (channelId.toLowerCase() === target.toLowerCase() ||
+                    String(channel.username || "").replace(/^@/, "").toLowerCase() === wanted ||
+                    String(channel.name || "").toLowerCase() === wanted)) {
+                    uid = String(channel.ownerId || "");
+                    if (uid) break;
+                }
+            }
+        }
+        if (!uid) return res.status(404).json({ success: false, error: "Could not find a ThoVid user for that email or channel." });
+
+        const now = Date.now();
+        const record = {
+            active: true,
+            status: "ACTIVE",
+            source: "manual-payment",
+            plan: "30-day",
+            durationDays: 30,
+            startedAt: now,
+            expiresAt: now + PREMIUM_DURATION_MS,
+            expiresAtISO: new Date(now + PREMIUM_DURATION_MS).toISOString(),
+            grantedBy: admin.uid,
+            updatedAt: now
+        };
+        await db.ref(`premiumEntitlements/${uid}`).set(record);
+        res.set("Cache-Control", "no-store").json({ success: true, uid, premium: record, message: "Premium granted for 30 days." });
+    } catch (error) {
+        console.error("PREMIUM ADMIN GRANT ERROR:", error.message);
+        res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
+            .json({ success: false, error: error.message || "Could not grant Premium." });
+    }
+});
+
+app.get("/premium/profile/:uid", async (req, res) => {
+    try {
+        const uid = String(req.params.uid || "");
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return res.status(400).json({ active: false });
+        const [premiumSnap, userSnap] = await Promise.all([
+            firebaseAdmin.database().ref(`premiumEntitlements/${uid}`).get(),
+            firebaseAdmin.database().ref(`users/${uid}/premiumRingColor`).get()
+        ]);
+        const record = premiumSnap.val() || {};
+        const active = record.active === true && Number(record.expiresAt || 0) > Date.now();
+        res.set("Cache-Control", "no-store").json({
+            active,
+            expiresAt: Number(record.expiresAt || 0),
+            color: /^#[0-9a-f]{6}$/i.test(userSnap.val() || "") ? userSnap.val() : "#f5b301"
+        });
+    } catch (error) {
+        console.error("PREMIUM PROFILE ERROR:", error.message);
+        res.status(500).json({ active: false });
+    }
+});
+
+app.get("/premium/admin-list", async (req, res) => {
+    try {
+        const admin = await getBearerUser(req);
+        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
+            return res.status(403).json({ success: false, error: "ThoVid administrator access required." });
+        }
+        const db = firebaseAdmin.database();
+        const [entitlementsSnap, usersSnap, channelsSnap] = await Promise.all([
+            db.ref("premiumEntitlements").get(), db.ref("users").get(), db.ref("channels").get()
+        ]);
+        const users = usersSnap.val() || {}, channels = channelsSnap.val() || {}, entries = [];
+        for (const [uid, original] of Object.entries(entitlementsSnap.val() || {})) {
+            if (!original) continue;
+            let record = original;
+            if (record.active === true && Number(record.expiresAt || 0) <= Date.now()) {
+                record = { ...record, active: false, status: "EXPIRED", expiredAt: Number(record.expiresAt || Date.now()), updatedAt: Date.now() };
+                await db.ref(`premiumEntitlements/${uid}`).set(record);
+            }
+            const channel = Object.entries(channels).find(([, value]) => value?.ownerId === uid);
+            entries.push({
+                uid, email: String(users[uid]?.email || ""),
+                channel: channel ? String(channel[1]?.name || channel[1]?.username || channel[0]) : "",
+                active: record.active === true && Number(record.expiresAt || 0) > Date.now(),
+                status: String(record.status || "UNKNOWN"), source: String(record.source || ""),
+                plan: String(record.plan || ""), startedAt: Number(record.startedAt || 0),
+                expiresAt: Number(record.expiresAt || 0)
+            });
+        }
+        entries.sort((a, b) => Number(b.active) - Number(a.active) || b.expiresAt - a.expiresAt);
+        res.set("Cache-Control", "no-store").json({ success: true, entries });
+    } catch (error) {
+        console.error("PREMIUM ADMIN LIST ERROR:", error.message);
+        res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
+            .json({ success: false, error: error.message || "Could not load Premium list." });
+    }
+});
+// ------------------ END THOVID PREMIUM / MANUAL 30-DAY GRANTS ------------------
+
+
 // -------------------- THOVID WEBRTC LIVE STREAMING --------------------
 // This server handles WebRTC signaling only. Media travels directly between
 // the creator and viewers. Free Render is not a guaranteed always-on media host.
