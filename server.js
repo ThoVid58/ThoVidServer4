@@ -918,11 +918,23 @@ app.get(
                 fields: "id,mimeType"
             });
 
-            // Serve image bytes from Google Drive, not through Render.
-            res.set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400");
-            return res.redirect(302,
-                `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileId)}&sz=w640`
+            const mimeType = String(meta.data.mimeType || "");
+            if (!mimeType.startsWith("image/")) {
+                return res.status(415).type("text/plain").send("The selected Drive file is not an image.");
+            }
+
+            const result = await d.files.get(
+                { fileId, alt: "media" },
+                { responseType: "stream" }
             );
+            upstream = result.data;
+            if (req.aborted || res.destroyed) {
+                upstream.destroy();
+                return;
+            }
+            res.set("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400");
+            res.type(mimeType);
+            return await pipelineAsync(upstream, res);
         } catch (error) {
             if (upstream && !upstream.destroyed) {
                 upstream.destroy();
@@ -933,9 +945,14 @@ app.get(
             console.error("THUMBNAIL ERROR:", error.message);
 
             if (!res.headersSent) {
-                res.status(statusOf(error) === 404 ? 404 : 502)
-                    .send("Could not load thumbnail.");
-                                } else {
+                if (statusOf(error) === 404) {
+                    res.status(200).type("image/svg+xml").set("Cache-Control", "no-store").send(
+                        '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><rect width="640" height="360" fill="#dedede"/><text x="320" y="185" text-anchor="middle" font-family="Arial,sans-serif" font-size="28" fill="#555">Thumbnail unavailable</text></svg>'
+                    );
+                } else {
+                    res.status(502).send("Could not load thumbnail.");
+                }
+            } else {
                 res.destroy();
             }
         }
@@ -1009,12 +1026,124 @@ function parseSingleByteRange(header, size) {
     return { start, end: Math.min(end, size - 1) };
 }
 
+
+function premiumTicketSecret() {
+    return String(process.env.STREAM_TICKET_SECRET || "");
+}
+
+function signPremiumStreamTicket(payload) {
+    const secret = premiumTicketSecret();
+    if (!secret || secret.length < 32) {
+        const error = new Error("STREAM_TICKET_SECRET must be configured in Render with at least 32 characters.");
+        error.httpStatus = 503;
+        throw error;
+    }
+    const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const signature = crypto.createHmac("sha256", secret).update(encoded).digest("base64url");
+    return encoded + "." + signature;
+}
+
+function verifyPremiumStreamTicket(ticket, expectedFileId) {
+    try {
+        const secret = premiumTicketSecret();
+        if (!secret || secret.length < 32) return null;
+        const parts = String(ticket || "").split(".");
+        if (parts.length !== 2) return null;
+        const expected = crypto.createHmac("sha256", secret).update(parts[0]).digest("base64url");
+        const a = Buffer.from(parts[1]);
+        const b = Buffer.from(expected);
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+        const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+        if (payload.fileId !== expectedFileId || !payload.uid || Number(payload.exp || 0) <= Date.now()) return null;
+        return payload;
+    } catch {
+        return null;
+    }
+}
+
+const premiumVideoLookupCache = new Map();
+async function findVideoRecordByDriveId(fileId) {
+    if (!firebaseAdminReady) {
+        const error = new Error("Firebase Admin is required to verify video access.");
+        error.httpStatus = 503;
+        throw error;
+    }
+    const cached = premiumVideoLookupCache.get(String(fileId));
+    if (cached && cached.expiresAt > Date.now()) return cached.video;
+    const snap = await firebaseAdmin.database().ref("videos").get();
+    const videos = snap.val() || {};
+    for (const [videoKey, video] of Object.entries(videos)) {
+        if (video && String(video.driveFileId || "") === String(fileId)) {
+            const found = { key: videoKey, ...video };
+            premiumVideoLookupCache.set(String(fileId), { video: found, expiresAt: Date.now() + 30000 });
+            return found;
+        }
+    }
+    premiumVideoLookupCache.set(String(fileId), { video: null, expiresAt: Date.now() + 30000 });
+    return null;
+}
+
+app.post("/premium/stream-ticket", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        const fileId = String(req.body?.fileId || "").trim();
+        if (!validFileId(fileId)) {
+            return res.status(400).json({ success: false, error: "Invalid video file ID." });
+        }
+        const video = await findVideoRecordByDriveId(fileId);
+        if (!video || video.premiumOnly !== true) {
+            return res.status(404).json({ success: false, error: "Premium video record not found." });
+        }
+
+        const isOwner = String(video.ownerId || "") === user.uid;
+        const entitlement = isOwner ? null :
+            (await firebaseAdmin.database().ref("premiumEntitlements/" + user.uid).get()).val();
+        const active = !!entitlement &&
+            entitlement.active === true &&
+            Number(entitlement.expiresAt || 0) > Date.now();
+
+        if (!isOwner && !active) {
+            return res.status(403).json({ success: false, error: "An active Premium membership is required to watch this video." });
+        }
+
+        const ticket = signPremiumStreamTicket({
+            uid: user.uid,
+            fileId,
+            exp: Date.now() + 5 * 60 * 1000
+        });
+        return res.set("Cache-Control", "no-store").json({ success: true, ticket, expiresInSeconds: 300 });
+    } catch (error) {
+        console.error("PREMIUM STREAM TICKET ERROR:", error.message);
+        return res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
+            .json({ success: false, error: error.message || "Could not authorize Premium playback." });
+    }
+});
+
 async function handleDriveStream(req, res, headOnly = false) {
     let upstream = null;
     try {
         const fileId = String(req.params.fileId || "").trim();
         if (!validFileId(fileId)) {
             return res.status(400).send("Invalid Google Drive file ID.");
+        }
+
+        const videoRecord = await findVideoRecordByDriveId(fileId);
+        if (videoRecord?.premiumOnly === true) {
+            const ticket = verifyPremiumStreamTicket(req.query.ticket, fileId);
+            if (!ticket) {
+                return res.status(403).send("Premium access is required for this video.");
+            }
+            const isOwner = String(videoRecord.ownerId || "") === String(ticket.uid);
+            if (!isOwner) {
+                const entitlement = (await firebaseAdmin.database()
+                    .ref("premiumEntitlements/" + ticket.uid).get()).val();
+                const active = !!entitlement &&
+                    entitlement.active === true &&
+                    Number(entitlement.expiresAt || 0) > Date.now();
+                if (!active) {
+                    return res.status(403).send("Your Premium membership is not active.");
+                }
+            }
         }
 
         const d = await getDrive();
