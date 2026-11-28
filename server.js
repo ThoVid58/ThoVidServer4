@@ -503,6 +503,61 @@ app.get("/health", (req, res) => {
     });
 });
 
+
+// Recovery endpoint: confirms an upload when Render's proxy returns a 502
+// after the video has already reached Google Drive.
+app.get("/upload/status/:uploadId", async (req, res) => {
+    try {
+        const uploadId = String(req.params.uploadId || "").trim();
+        if (!/^[a-zA-Z0-9_-]{8,100}$/.test(uploadId)) {
+            return res.status(400).json({ success: false, error: "Invalid upload ID." });
+        }
+
+        const videoMeta = await findExistingUpload(uploadId);
+        if (!videoMeta) {
+            return res.status(202).set("Cache-Control", "no-store").json({
+                success: false,
+                pending: true
+            });
+        }
+
+        const thumbnailMeta = await findExistingThumbnail(uploadId);
+        const protocol = String(req.headers["x-forwarded-proto"] || req.protocol)
+            .split(",")[0].trim();
+        const baseUrl = `${protocol}://${req.get("host")}`;
+        const fileId = videoMeta.id;
+        const thumbnailFileId = thumbnailMeta?.id || null;
+
+        return res.set("Cache-Control", "no-store").json({
+            success: true,
+            uploadId,
+            fileId,
+            name: videoMeta.name || "video.mp4",
+            mimeType: "video/mp4",
+            size: videoMeta.size || null,
+            driveUrl: `https://drive.google.com/file/d/${fileId}/view`,
+            previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
+            streamUrl: `${baseUrl}/stream/${fileId}`,
+            playbackQuality: "original",
+            lowQualityFileId: null,
+            thumbnailFileId,
+            thumbnailDriveUrl: thumbnailFileId
+                ? `https://drive.google.com/file/d/${thumbnailFileId}/view`
+                : null,
+            thumbnailPreviewUrl: thumbnailFileId
+                ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbnailFileId)}&sz=w640`
+                : null
+        });
+    } catch (error) {
+        console.error("UPLOAD STATUS ERROR:", error.message);
+        return res.status(503).set("Cache-Control", "no-store").json({
+            success: false,
+            pending: true,
+            error: "Upload status is temporarily unavailable."
+        });
+    }
+});
+
 app.get("/auth/status", async (req, res) => {
     try {
         const auth = await getAuth();
@@ -552,20 +607,23 @@ app.post(
                 req.body.name || videoFile.originalname
             ).slice(0, 240);
 
-            // Always store a real H.264/AAC MP4, not a renamed WebM file.
-            localConvertedVideo = await convertVideoToMp4(localVideo);
             const mp4BaseName = path.basename(requestedVideoName, path.extname(requestedVideoName)) || "ThoVid-video";
             const videoName = `${mp4BaseName}.mp4`;
-            const storedVideoSize = fs.statSync(localConvertedVideo).size;
 
+            // Check Drive BEFORE transcoding. A retry can reuse a completed
+            // uploadId immediately instead of converting and uploading again.
             let videoMeta = await findExistingUpload(uploadId);
             let fileId;
             let folderId;
+            let storedVideoSize = Number(videoMeta?.size) || 0;
 
             if (videoMeta) {
                 fileId = videoMeta.id;
                 folderId = videoMeta.parents?.[0] || null;
             } else {
+                localConvertedVideo = await convertVideoToMp4(localVideo);
+                storedVideoSize = fs.statSync(localConvertedVideo).size;
+
                 folderId = await createOrFindVideoFolder(
                     videoName,
                     uploadId
@@ -1839,6 +1897,12 @@ app.post("/live/end/:streamId", async (req, res) => {
     }
 });
 const server = http.createServer(app);
+// Avoid Node's own request/socket timeout interrupting large video uploads.
+// The hosting provider's edge/proxy timeout still applies independently.
+server.requestTimeout = 0;
+server.timeout = 0;
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 
 server.on("upgrade", (request, socket, head) => {
