@@ -52,23 +52,35 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
 
-// CORS runs before body parsing and every route. The frontend is hosted on
-// GitHub Pages and sends Authorization + JSON headers, which triggers OPTIONS.
-// This API uses Bearer-token auth (not cookies), so wildcard origin is safe.
-// Keep this middleware first; do not move it below any route or error handler.
+// CORS must run before every route and before body parsing so even OPTIONS
+// preflight responses and error responses include the required headers.
+// Wildcard origin is intentional: this API authenticates with Bearer tokens,
+// not browser cookies, and the ThoVid page may be opened from file:// (Origin: null).
 app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Origin, X-Requested-With, Range");
-    res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type");
+
+    const requestedHeaders = req.headers["access-control-request-headers"];
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        requestedHeaders || "Content-Type, Authorization, Range, Accept"
+    );
+
+    res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+    );
     res.setHeader("Access-Control-Max-Age", "86400");
 
+    // Some browsers may send this during a private-network preflight.
     if (req.headers["access-control-request-private-network"] === "true") {
         res.setHeader("Access-Control-Allow-Private-Network", "true");
     }
 
-    // End preflight immediately; do not require auth or run route handlers.
-    if (req.method === "OPTIONS") return res.status(204).end();
+    if (req.method === "OPTIONS") {
+        return res.status(204).end();
+    }
+
     next();
 });
 
