@@ -1122,48 +1122,6 @@ app.post("/premium/admin-grant", async (req, res) => {
     }
 });
 
-app.post("/premium/admin-remove", async (req, res) => {
-    try {
-        const admin = await getBearerUser(req);
-        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
-            return res.status(403).json({ success: false, error: "ThoVid administrator access required." });
-        }
-        if (!firebaseAdminReady) {
-            return res.status(503).json({ success: false, error: "Firebase Admin is not configured." });
-        }
-        const uid = String(req.body?.uid || "").trim();
-        if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) {
-            return res.status(400).json({ success: false, error: "A valid account UID is required." });
-        }
-        const ref = firebaseAdmin.database().ref(`premiumEntitlements/${uid}`);
-        const snap = await ref.get();
-        if (!snap.exists()) {
-            return res.status(404).json({ success: false, error: "This account has no Premium record." });
-        }
-        const now = Date.now();
-        const record = {
-            ...(snap.val() || {}),
-            active: false,
-            status: "REVOKED",
-            revokedAt: now,
-            revokedBy: admin.uid,
-            revokedReason: "admin-removed",
-            updatedAt: now
-        };
-        await ref.set(record);
-        res.set("Cache-Control", "no-store").json({
-            success: true,
-            uid,
-            premium: record,
-            message: "Premium access removed."
-        });
-    } catch (error) {
-        console.error("PREMIUM ADMIN REMOVE ERROR:", error.message);
-        res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
-            .json({ success: false, error: error.message || "Could not remove Premium." });
-    }
-});
-
 app.get("/premium/profile/:uid", async (req, res) => {
     try {
         const uid = String(req.params.uid || "");
