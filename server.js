@@ -1989,15 +1989,44 @@ app.post("/live/create", async (req, res) => {
     }
 });
 
+async function thovidMarkLiveEnded(streamId, reason = "publisher-disconnected") {
+    const db = firebaseAdmin.database();
+    const updates = {};
+    updates["liveStreams/" + streamId + "/status"] = "ended";
+    updates["liveStreams/" + streamId + "/endedAt"] = Date.now();
+    updates["liveStreams/" + streamId + "/viewerCount"] = 0;
+    updates["activeLiveStreams/" + streamId] = null;
+    try { await db.ref().update(updates); }
+    catch (error) { console.warn("Could not clear stale live stream " + streamId + " (" + reason + "):", error.message); }
+    const room = liveRooms.get(streamId);
+    if (room) {
+        for (const viewer of room.viewers.values()) {
+            wsSend(viewer.ws, {type:"stream-ended"});
+            try { viewer.ws.close(); } catch {}
+        }
+        liveRooms.delete(streamId);
+    }
+}
 app.get("/live/status/:streamId", async (req, res) => {
     try {
         const streamId = String(req.params.streamId || "");
         if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
-        const snap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
-        if (!snap.exists()) return res.status(404).json({success:false,error:"Live stream not found."});
+        const db = firebaseAdmin.database();
+        const snap = await db.ref("liveStreams").child(streamId).get();
+        if (!snap.exists()) {
+            await db.ref("activeLiveStreams").child(streamId).remove().catch(() => {});
+            return res.status(404).json({success:false,status:"ended",error:"Live stream not found."});
+        }
         const value = snap.val();
+        const room = liveRooms.get(streamId);
+        const publisherConnected = !!room?.publisher && room.publisher.ws.readyState === WebSocket.OPEN;
+        if (value.status !== "live" || !publisherConnected) {
+            await thovidMarkLiveEnded(streamId, publisherConnected ? "session-not-live" : "publisher-missing");
+            res.set("Cache-Control", "no-store");
+            return res.status(410).json({success:false,streamId,status:"ended",error:"This stream has ended or the broadcaster disconnected."});
+        }
         res.set("Cache-Control", "no-store");
-        res.json({success:true, streamId, title:value.title || "Live stream", status:value.status, channelId:value.channelId, viewerCount:Number(value.viewerCount || 0)});
+        res.json({success:true,streamId,title:value.title || "Live stream",status:"live",channelId:value.channelId,viewerCount:Number(value.viewerCount || 0)});
     } catch (error) {
         res.status(500).json({success:false,error:"Could not read live stream status."});
     }
@@ -2124,7 +2153,10 @@ wss.on("connection", ws => {
                     await firebaseAdmin.database().ref("liveStreams").child(message.streamId).update({status:"live",startedAt:Date.now()});
                     wsSend(ws,{type:"ready",clientId:client.id,role:"publisher"});
                 } else {
-                    if (session.status !== "live" || !room.publisher || room.publisher.ws.readyState !== WebSocket.OPEN) throw new Error("This stream is not live right now.");
+                    if (session.status !== "live" || !room.publisher || room.publisher.ws.readyState !== WebSocket.OPEN) {
+                        await thovidMarkLiveEnded(message.streamId, "viewer-found-no-publisher");
+                        throw new Error("This stream is not live right now.");
+                    }
                     if (room.viewers.size >= MAX_LIVE_VIEWERS) throw new Error("This stream has reached its viewer limit.");
                     client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"viewer",streamId:message.streamId,ws};
                     room.viewers.set(client.id,client);
@@ -2159,12 +2191,8 @@ wss.on("connection", ws => {
         }
 
         if (message.type === "publisher-ended" && client.role === "publisher") {
-            try { await firebaseAdmin.database().ref("liveStreams").child(client.streamId).update({status:"ended",endedAt:Date.now(),viewerCount:0}); } catch {}
-            for (const viewer of room.viewers.values()) {
-                wsSend(viewer.ws,{type:"stream-ended"});
-                try { viewer.ws.close(); } catch {}
-            }
-            liveRooms.delete(client.streamId);
+            await thovidMarkLiveEnded(client.streamId, "publisher-ended");
+            try { ws.close(); } catch {}
         }
     });
 
@@ -2175,12 +2203,7 @@ wss.on("connection", ws => {
         if (!room) return;
         if (client.role === "publisher" && room.publisher?.id === client.id) {
             room.publisher = null;
-            try { await firebaseAdmin.database().ref("liveStreams").child(client.streamId).update({status:"ended",endedAt:Date.now(),viewerCount:0}); } catch {}
-            for (const viewer of room.viewers.values()) {
-                wsSend(viewer.ws,{type:"stream-ended"});
-                try { viewer.ws.close(); } catch {}
-            }
-            liveRooms.delete(client.streamId);
+            await thovidMarkLiveEnded(client.streamId, "publisher-socket-closed");
         } else {
             room.viewers.delete(client.id);
             if (room.publisher) wsSend(room.publisher.ws,{type:"viewer-left",clientId:client.id});
