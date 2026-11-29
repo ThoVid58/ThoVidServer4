@@ -2043,20 +2043,13 @@ app.post("/live/end/:streamId", async (req, res) => {
         if (snap.val().ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
             return res.status(403).json({success:false,error:"You cannot end this stream."});
         }
-        await ref.update({status:"ended",endedAt:Date.now(),viewerCount:0});
+        await thovidMarkLiveEnded(streamId, "api-end-request");
         const room = liveRooms.get(streamId);
-        if (room) {
-            for (const peer of room.viewers.values()) {
-                try { peer.ws.send(JSON.stringify({type:"stream-ended"})); } catch {}
-                try { peer.ws.close(); } catch {}
-            }
-            if (room.publisher) {
-                try { room.publisher.ws.send(JSON.stringify({type:"stream-ended"})); } catch {}
-                try { room.publisher.ws.close(); } catch {}
-            }
-            liveRooms.delete(streamId);
+        if (room?.publisher) {
+            try { room.publisher.ws.send(JSON.stringify({type:"stream-ended"})); } catch {}
+            try { room.publisher.ws.close(); } catch {}
         }
-        res.json({success:true});
+        res.set("Cache-Control", "no-store").json({success:true});
     } catch (error) {
         res.status(401).json({success:false,error:error.message || "Could not end stream."});
     }
