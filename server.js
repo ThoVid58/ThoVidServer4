@@ -2004,6 +2004,10 @@ async function thovidMarkLiveEnded(streamId, reason = "publisher-disconnected") 
             wsSend(viewer.ws, {type:"stream-ended"});
             try { viewer.ws.close(); } catch {}
         }
+        if (room.publisher) {
+            wsSend(room.publisher.ws, {type:"stream-ended"});
+            try { room.publisher.ws.close(); } catch {}
+        }
         liveRooms.delete(streamId);
     }
 }
