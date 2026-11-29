@@ -70,32 +70,26 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
 
-// CORS must run before every route and before body parsing so even OPTIONS
-// preflight responses and error responses include the required headers.
-// Wildcard origin is intentional: this API authenticates with Bearer tokens,
-// not browser cookies. Host the page on HTTPS; file:// pages have opaque origins
-// and can behave inconsistently across browser features and WebSockets.
+// CORS runs before every route, authentication check, and body parser.
+// Explicitly allow the production GitHub Pages origin and the headers used by
+// ThoVid's Bearer-token API. OPTIONS is answered here for every endpoint.
 app.use((req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    const origin = req.headers.origin;
+    if (origin === "https://thovid58.github.io") {
+        res.setHeader("Access-Control-Allow-Origin", "https://thovid58.github.io");
+    }
+    res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
-
-    const requestedHeaders = req.headers["access-control-request-headers"];
-    // Echo the browser's requested header names for valid preflight requests.
-    // This avoids rejecting future ThoVid API headers as the client evolves.
-    // Wildcard origin is safe here because this API does not use cookies.
     res.setHeader(
         "Access-Control-Allow-Headers",
-        requestedHeaders || "Authorization, Content-Type, Range, Accept, X-Requested-With"
+        "Authorization, Content-Type, Range, Accept, X-Requested-With"
     );
-    res.setHeader("Vary", "Origin");
-
     res.setHeader(
         "Access-Control-Expose-Headers",
         "Content-Length, Content-Range, Accept-Ranges, Content-Type"
     );
     res.setHeader("Access-Control-Max-Age", "86400");
 
-    // Some browsers may send this during a private-network preflight.
     if (req.headers["access-control-request-private-network"] === "true") {
         res.setHeader("Access-Control-Allow-Private-Network", "true");
     }
