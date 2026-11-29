@@ -1923,7 +1923,11 @@ app.post("/account/finalize-delete", async(req,res) => {
 });
 
 function getLiveIceServers() {
-    const fallback = [{ urls: "stun:stun.l.google.com:19302" }];
+    const fallback = [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun.cloudflare.com:3478" },
+        { urls: "stun:global.stun.twilio.com:3478" }
+    ];
     if (!process.env.LIVE_ICE_SERVERS_JSON) return fallback;
     try {
         const parsed = JSON.parse(process.env.LIVE_ICE_SERVERS_JSON);
@@ -1966,6 +1970,9 @@ app.post("/live/create", async (req, res) => {
             ownerEmail: user.email || "",
             channelId,
             title: String(req.body?.title || "Live stream").slice(0, 100),
+            description: String(req.body?.description || "").slice(0, 2000),
+            category: String(req.body?.category || "Entertainment").slice(0, 60),
+            madeForKids: req.body?.madeForKids === true,
             status: "waiting",
             createdAt: Date.now(),
             viewerCount: 0
@@ -2024,7 +2031,7 @@ app.get("/live/status/:streamId", async (req, res) => {
             return res.status(410).json({success:false,streamId,status:"ended",error:"This stream has ended or the broadcaster disconnected."});
         }
         res.set("Cache-Control", "no-store");
-        res.json({success:true,streamId,title:value.title || "Live stream",status:"live",channelId:value.channelId,viewerCount:Number(value.viewerCount || 0)});
+        res.json({success:true,streamId,title:value.title || "Live stream",description:value.description || "",category:value.category || "Entertainment",madeForKids:value.madeForKids === true,status:"live",channelId:value.channelId,viewerCount:Number(value.viewerCount || 0)});
     } catch (error) {
         res.status(500).json({success:false,error:"Could not read live stream status."});
     }
