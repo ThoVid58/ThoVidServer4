@@ -2032,6 +2032,32 @@ app.post("/live/end/:streamId", async (req, res) => {
         res.status(401).json({success:false,error:error.message || "Could not end stream."});
     }
 });
+// Consistent JSON errors for unknown routes and upload middleware failures.
+// CORS headers are repeated here so application-level 404/413/500 responses
+// remain readable by the GitHub Pages frontend.
+app.use((req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "no-store");
+    res.status(404).json({
+        success: false,
+        error: "Endpoint not found: " + req.method + " " + req.path
+    });
+});
+
+app.use((error, req, res, next) => {
+    console.error("HTTP REQUEST ERROR:", error?.stack || error);
+    if (res.headersSent) return next(error);
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "no-store");
+    const status = Number(error?.status || error?.statusCode) || 500;
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+        success: false,
+        error: status === 413
+            ? "Upload is too large. The maximum video size is 1 GB."
+            : (error?.message || "The server could not complete this request.")
+    });
+});
+
 const server = http.createServer(app);
 // Avoid Node's own request/socket timeout interrupting large video uploads.
 // The hosting provider's edge/proxy timeout still applies independently.
