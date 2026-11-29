@@ -80,9 +80,11 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
 
     const requestedHeaders = req.headers["access-control-request-headers"];
+    // Explicitly allow the headers used by the website Premium API.
+    // Keep the list broad enough for media and other API clients.
     res.setHeader(
         "Access-Control-Allow-Headers",
-        requestedHeaders || "Content-Type, Authorization, Range, Accept"
+        "Authorization, Content-Type, Range, Accept, X-Requested-With"
     );
 
     res.setHeader(
