@@ -80,12 +80,14 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
 
     const requestedHeaders = req.headers["access-control-request-headers"];
-    // Explicitly allow the headers used by the website Premium API.
-    // Keep the list broad enough for media and other API clients.
+    // Echo the browser's requested header names for valid preflight requests.
+    // This avoids rejecting future ThoVid API headers as the client evolves.
+    // Wildcard origin is safe here because this API does not use cookies.
     res.setHeader(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, Range, Accept, X-Requested-With"
+        requestedHeaders || "Authorization, Content-Type, Range, Accept, X-Requested-With"
     );
+    res.setHeader("Vary", "Origin");
 
     res.setHeader(
         "Access-Control-Expose-Headers",
