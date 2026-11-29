@@ -1,5 +1,3 @@
-// REQUIRED BEFORE DEPLOY: run `npm install ffmpeg-static` in the Node.js server project and commit package.json/package-lock.json.
-// Then copy this complete text into server.js in your Render service repository.
 
 const express = require("express");
 const multer = require("multer");
@@ -17,7 +15,7 @@ const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number.parseInt(process.env.PORT, 10) || 3000;
 
 let firebaseAdminReady = false;
 try {
@@ -52,6 +50,21 @@ const pipelineAsync = promisify(pipeline);
 let drive = null;
 let authPromise = null;
 let activeUploads = 0;
+
+// Keep recent upload state in memory. The browser polls this endpoint after a
+// proxy/network interruption; while an upload is running, do not issue repeated
+// Google Drive list queries every few seconds.
+const uploadJobStates = new Map();
+const MAX_UPLOAD_JOB_STATES = 500;
+function rememberUploadState(uploadId, state) {
+    if (!uploadId) return;
+    uploadJobStates.delete(uploadId);
+    uploadJobStates.set(uploadId, { ...state, updatedAt: Date.now() });
+    while (uploadJobStates.size > MAX_UPLOAD_JOB_STATES) {
+        const oldestId = uploadJobStates.keys().next().value;
+        uploadJobStates.delete(oldestId);
+    }
+}
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
@@ -135,48 +148,134 @@ function cleanup(file) {
     }
 }
 
-// Convert every uploaded video to a browser-friendly MP4 before sending it to Drive.
-// ffmpeg-static is included as a project dependency so Render has an FFmpeg binary.
-function convertVideoToMp4(inputPath) {
+// Keep video processing inside the memory budget of Render's small instances.
+// Probe codecs first: browser-compatible MP4 files are uploaded unchanged, compatible
+// codecs in other containers are remuxed without decoding, and only incompatible
+// files are transcoded (with a 1280px maximum dimension).
+function probeVideoStreams(inputPath) {
     return new Promise((resolve, reject) => {
         if (!ffmpegPath) {
             return reject(new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy."));
         }
 
-        const outputPath = `${inputPath}.converted.mp4`;
-        const args = [
-            "-y",
-            "-i", inputPath,
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-movflags", "+faststart",
-            "-f", "mp4",
-            outputPath
-        ];
+        const child = spawn(ffmpegPath, ["-hide_banner", "-i", inputPath], {
+            stdio: ["ignore", "ignore", "pipe"]
+        });
+        let output = "";
 
-        const child = spawn(ffmpegPath, args, { stdio: ["ignore", "ignore", "pipe"] });
+        child.stderr.on("data", chunk => {
+            output = (output + chunk.toString()).slice(-16000);
+        });
+        child.once("error", reject);
+        child.once("close", () => {
+            const videoCodec = output.match(/\bVideo:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            const audioCodec = output.match(/\bAudio:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            resolve({ videoCodec, audioCodec });
+        });
+    });
+}
+
+function runFfmpeg(args, outputPath, mode) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(ffmpegPath, args, {
+            stdio: ["ignore", "ignore", "pipe"]
+        });
         let errorOutput = "";
+
         child.stderr.on("data", chunk => {
             errorOutput = (errorOutput + chunk.toString()).slice(-12000);
         });
         child.once("error", error => {
             cleanup(outputPath);
-            reject(new Error(`Could not start FFmpeg: ${error.message}`));
+            reject(new Error("Could not start FFmpeg: " + error.message));
         });
         child.once("close", code => {
             if (code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
                 cleanup(outputPath);
-                return reject(new Error(`Video conversion to MP4 failed. ${errorOutput.slice(-1500)}`));
+                return reject(new Error(
+                    mode + " failed. " + errorOutput.slice(-1500)
+                ));
             }
             resolve(outputPath);
         });
     });
+}
+
+async function convertVideoToMp4(inputPath) {
+    if (!ffmpegPath) {
+        throw new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy.");
+    }
+
+    const outputPath = `${inputPath}.converted.mp4`;
+    let streams = { videoCodec: null, audioCodec: null };
+
+    try {
+        streams = await probeVideoStreams(inputPath);
+    } catch (error) {
+        console.warn("Video probe failed; using memory-limited conversion:", error.message);
+    }
+
+    const browserCompatible =
+        streams.videoCodec === "h264" &&
+        (!streams.audioCodec || streams.audioCodec === "aac");
+
+    // A correctly named H.264/AAC MP4 needs no decoding or second disk copy.
+    if (browserCompatible && path.extname(inputPath).toLowerCase() === ".mp4") {
+        console.log("Video processing: compatible MP4 passthrough.");
+        return inputPath;
+    }
+
+    // Remux compatible streams into MP4 without decoding. This uses far less
+    // CPU/RAM than transcoding and preserves the original video quality.
+    if (browserCompatible) {
+        try {
+            await runFfmpeg([
+                "-y",
+                "-i", inputPath,
+                "-map", "0:v:0",
+                "-map", "0:a:0?",
+                "-c", "copy",
+                "-movflags", "+faststart",
+                "-f", "mp4",
+                outputPath
+            ], outputPath, "MP4 remux");
+            console.log("Video processing: remuxed compatible H.264/AAC streams.");
+            return outputPath;
+        } catch (error) {
+            console.warn("MP4 remux failed; falling back to safe transcode:", error.message);
+        }
+    }
+
+    // Limit decoded frame size and all FFmpeg thread pools. A 1280px maximum
+    // dimension keeps 4K/8K uploads from exhausting a 512 MB Render instance.
+    const args = [
+        "-y",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-filter_threads", "1",
+        "-threads", "1",
+        "-i", inputPath,
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-sn",
+        "-dn",
+        "-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-threads", "1",
+        "-crf", "25",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-ac", "2",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+        outputPath
+    ];
+
+    await runFfmpeg(args, outputPath, "Memory-limited MP4 transcode");
+    console.log("Video processing: transcoded to H.264/AAC with a 1280px maximum dimension.");
+    return outputPath;
 }
 
 function statusOf(error) {
@@ -513,11 +612,33 @@ app.get("/upload/status/:uploadId", async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid upload ID." });
         }
 
+        const knownState = uploadJobStates.get(uploadId);
+        if (knownState?.status === "processing") {
+            return res.status(202).set("Cache-Control", "no-store").json({
+                success: false,
+                pending: true,
+                state: "processing"
+            });
+        }
+        if (knownState?.status === "completed" && knownState.result) {
+            return res.set("Cache-Control", "no-store").json(knownState.result);
+        }
+        if (knownState?.status === "failed") {
+            return res.status(500).set("Cache-Control", "no-store").json({
+                success: false,
+                pending: false,
+                error: knownState.error || "The upload failed on this server."
+            });
+        }
+
+        // No local state usually means this process restarted after the upload
+        // began. Fall back to Drive once to recover a file completed before restart.
         const videoMeta = await findExistingUpload(uploadId);
         if (!videoMeta) {
             return res.status(202).set("Cache-Control", "no-store").json({
                 success: false,
-                pending: true
+                pending: true,
+                state: "not-found-yet"
             });
         }
 
@@ -585,6 +706,7 @@ app.post(
         let localVideo = null;
         let localConvertedVideo = null;
         let localThumbnail = null;
+        let uploadId = null;
 
         try {
             const videoFile = req.files?.video?.[0];
@@ -600,8 +722,9 @@ app.post(
             localVideo = videoFile.path;
             localThumbnail = thumbnailFile?.path || null;
 
+            uploadId = safeUploadId(req.body.uploadId);
+            rememberUploadState(uploadId, { status: "processing" });
             const d = await getDrive();
-            const uploadId = safeUploadId(req.body.uploadId);
 
             const requestedVideoName = String(
                 req.body.name || videoFile.originalname
@@ -727,7 +850,7 @@ app.post(
 
             res.set("Cache-Control", "no-store");
 
-            res.json({
+            const uploadResponse = {
                 success: true,
                 uploadId,
                 fileId,
@@ -746,7 +869,9 @@ app.post(
                 thumbnailPreviewUrl: thumbnailFileId
                     ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbnailFileId)}&sz=w640`
                     : null
-            });
+            };
+            rememberUploadState(uploadId, { status: "completed", result: uploadResponse });
+            res.json(uploadResponse);
 
             console.log("Upload complete:", fileId);
         } catch (error) {
@@ -754,6 +879,12 @@ app.post(
                 "UPLOAD ERROR:",
                 error.message || error
             );
+            if (uploadId) {
+                rememberUploadState(uploadId, {
+                    status: "failed",
+                    error: error.message || "Upload failed."
+                });
+            }
 
             cleanup(localVideo);
             cleanup(localConvertedVideo);
@@ -1000,7 +1131,7 @@ app.get(
 
             if (req.aborted || res.destroyed) return;
 
-            console.error("THUMBNAIL ERROR:", error.message);
+            console.warn("THUMBNAIL UNAVAILABLE; returning fallback image:", error.message);
 
             if (!res.headersSent) {
                 if (statusOf(error) === 404) {
@@ -1582,6 +1713,8 @@ app.post("/moderation/delete-terminated-account", async (req,res) => {
         );
         const ownedVideoIds = new Set(ownedVideos.map(([id]) => id));
 
+        const updates = {};
+
         // Remove this user's likes/dislikes from videos owned by other creators.
         // Keep the public counters consistent with the removed reaction records.
         for (const [videoId,video] of Object.entries(videos)) {
@@ -1609,7 +1742,6 @@ app.post("/moderation/delete-terminated-account", async (req,res) => {
             if (session?.ownerId === ownerUid) ownedLiveIds.add(id);
         }
 
-        const updates = {};
         for (const id of ownedChannelIds) {
             updates["channels/"+id] = null;
             updates["communityPosts/"+id] = null;
@@ -1901,7 +2033,7 @@ const server = http.createServer(app);
 // The hosting provider's edge/proxy timeout still applies independently.
 server.requestTimeout = 0;
 server.timeout = 0;
-server.keepAliveTimeout = 65000;
+server.keepAliveTimeout = 120000;
 server.headersTimeout = 66000;
 const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 
@@ -2056,9 +2188,22 @@ app.use((err, req, res, next) => {
     }
 });
 
+server.on("error", (error) => {
+    console.error("HTTP SERVER LISTEN ERROR:", error);
+    // A failed bind must be visible to Render and must not be mistaken for
+    // a healthy server that merely logged its startup message.
+    process.exitCode = 1;
+});
+
+server.on("close", () => {
+    console.error("HTTP SERVER CLOSED unexpectedly.");
+});
+
 server.listen(PORT, "0.0.0.0", () => {
-    console.log("ThoVid server started.");
-    console.log("Port:", PORT);
+    const address = server.address();
+    console.log("ThoVid server started and accepting connections.");
+    console.log("Bound address:", typeof address === "object" && address ? address.address : "unknown");
+    console.log("Port:", typeof address === "object" && address ? address.port : PORT);
     console.log("Health endpoint: /health");
     console.log("WebRTC signaling: /live-signal");
     console.log("Maximum live viewers per stream:", MAX_LIVE_VIEWERS);
