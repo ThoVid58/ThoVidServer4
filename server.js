@@ -168,7 +168,12 @@ function probeVideoStreams(inputPath) {
         child.once("close", () => {
             const videoCodec = output.match(/\bVideo:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
             const audioCodec = output.match(/\bAudio:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
-            resolve({ videoCodec, audioCodec });
+            const pixelFormat = output.match(/\b(yuv420p|yuvj420p|yuv422p|yuv444p|yuv420p10le|p010le)\b/i)?.[1]?.toLowerCase() || null;
+            const dimensions = output.match(/\b(\d{2,5})x(\d{2,5})\b/);
+            const width = dimensions ? Number(dimensions[1]) : null;
+            const height = dimensions ? Number(dimensions[2]) : null;
+            const profile = output.match(/\bVideo:\s*[a-zA-Z0-9_]+\s*\(([^)]+)\)/i)?.[1]?.toLowerCase() || null;
+            resolve({ videoCodec, audioCodec, pixelFormat, width, height, profile });
         });
     });
 }
@@ -213,18 +218,21 @@ async function convertVideoToMp4(inputPath) {
         console.warn("Video probe failed; using memory-limited conversion:", error.message);
     }
 
+    // For broad Chromebook, iPad, Linux and desktop browser support, only
+    // accept 8-bit 4:2:0 H.264 + AAC sources at up to 1080p as safe passthrough.
+    // H.264 10-bit/4:2:2/4:4:4 and oversized sources can otherwise produce
+    // audio-only playback on devices whose hardware decoder rejects the stream.
     const browserCompatible =
         streams.videoCodec === "h264" &&
-        (!streams.audioCodec || streams.audioCodec === "aac");
+        (!streams.audioCodec || streams.audioCodec === "aac") &&
+        streams.pixelFormat === "yuv420p" &&
+        Number(streams.width) > 0 &&
+        Number(streams.height) > 0 &&
+        Math.max(streams.width, streams.height) <= 1920 &&
+        !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
 
-    // A correctly named H.264/AAC MP4 needs no decoding or second disk copy.
-    if (browserCompatible && path.extname(inputPath).toLowerCase() === ".mp4") {
-        console.log("Video processing: compatible MP4 passthrough.");
-        return inputPath;
-    }
-
-    // Remux compatible streams into MP4 without decoding. This uses far less
-    // CPU/RAM than transcoding and preserves the original video quality.
+    // Even compatible sources are remuxed to put MP4 metadata at the front,
+    // making playback and seeking work reliably with HTTP byte-range requests.
     if (browserCompatible) {
         try {
             await runFfmpeg([
