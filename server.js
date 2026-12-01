@@ -168,7 +168,7 @@ function probeVideoStreams(inputPath) {
         child.once("close", () => {
             const videoCodec = output.match(/\bVideo:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
             const audioCodec = output.match(/\bAudio:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
-            const pixelFormat = output.match(/\\b(yuv420p10le|yuvj420p|yuv422p|yuv444p|p010le|yuv420p)\\b/i)?.[1]?.toLowerCase() || null;
+            const pixelFormat = output.match(/\b(yuv420p10le|yuvj420p|yuv422p|yuv444p|p010le|yuv420p)\b/i)?.[1]?.toLowerCase() || null;
             const dimensions = output.match(/\b(\d{2,5})x(\d{2,5})\b/);
             const width = dimensions ? Number(dimensions[1]) : null;
             const height = dimensions ? Number(dimensions[2]) : null;
