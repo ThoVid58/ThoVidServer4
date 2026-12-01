@@ -1455,6 +1455,37 @@ app.get("/premium/status", async (req, res) => {
     }
 });
 
+app.post("/premium/remove", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) {
+            return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        }
+        const user = await getBearerUser(req);
+        const ref = firebaseAdmin.database().ref("premiumEntitlements").child(user.uid);
+        const snapshot = await ref.get();
+        const existing = snapshot.val() || {};
+        const now = Date.now();
+        const record = {
+            ...existing,
+            active:false,
+            status:"CANCELLED",
+            cancelledAt:now,
+            cancelledBy:user.uid,
+            updatedAt:now
+        };
+        await ref.set(record);
+        res.set("Cache-Control","no-store").json({
+            success:true,
+            premium:{...record,active:false},
+            message:"ThoVid Premium has been removed."
+        });
+    } catch(error) {
+        console.error("PREMIUM REMOVE ERROR:",error.message);
+        res.status(error.httpStatus || (error.message==="Sign in is required."?401:500))
+            .json({success:false,error:error.message||"Could not remove Premium."});
+    }
+});
+
 app.post("/premium/admin-grant", async (req, res) => {
     try {
         const admin = await getBearerUser(req);
