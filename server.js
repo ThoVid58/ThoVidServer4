@@ -205,6 +205,11 @@ function runFfmpeg(args, outputPath, mode) {
 }
 
 async function convertVideoToMp4(inputPath) {
+    const processingStartedAt = Date.now();
+    console.log("VIDEO PROCESSING START:", {
+        file: path.basename(inputPath),
+        bytes: fs.existsSync(inputPath) ? fs.statSync(inputPath).size : 0
+    });
     if (!ffmpegPath) {
         throw new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy.");
     }
@@ -245,7 +250,7 @@ async function convertVideoToMp4(inputPath) {
                 "-f", "mp4",
                 outputPath
             ], outputPath, "MP4 remux");
-            console.log("Video processing: remuxed compatible H.264/AAC streams.");
+            console.log("VIDEO PROCESSING COMPLETE:", { mode: "remux", seconds: Math.round((Date.now() - processingStartedAt) / 1000) });
             return outputPath;
         } catch (error) {
             console.warn("MP4 remux failed; falling back to safe transcode:", error.message);
@@ -280,7 +285,7 @@ async function convertVideoToMp4(inputPath) {
     ];
 
     await runFfmpeg(args, outputPath, "Memory-limited MP4 transcode");
-    console.log("Video processing: transcoded to H.264/AAC with a 1280px maximum dimension.");
+    console.log("VIDEO PROCESSING COMPLETE:", { mode: "transcode", seconds: Math.round((Date.now() - processingStartedAt) / 1000), outputBytes: fs.statSync(outputPath).size });
     return outputPath;
 }
 
@@ -758,6 +763,8 @@ app.post(
                     uploadId
                 );
 
+                const driveUploadStartedAt = Date.now();
+                console.log("DRIVE VIDEO UPLOAD START:", { uploadId, bytes: storedVideoSize });
                 const result = await d.files.create({
                     requestBody: {
                         name: videoName,
@@ -775,6 +782,7 @@ app.post(
                 });
 
                 videoMeta = result.data;
+                console.log("DRIVE VIDEO UPLOAD COMPLETE:", { uploadId, seconds: Math.round((Date.now() - driveUploadStartedAt) / 1000), bytes: Number(videoMeta.size) || storedVideoSize });
                 fileId = videoMeta.id;
 
                 if (!fileId) {
