@@ -1815,6 +1815,16 @@ app.post("/games/:gameId/vote", async (req,res) => {
         return res.json({success:true,vote:next});
     } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not save vote."}); }
 });
+app.get("/games/:gameId/comments", async (req,res) => {
+    try {
+        await getBearerUser(req);
+        const id=String(req.params.gameId||"");
+        const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
+        if(!game||game.status!=="published")return res.status(404).json({success:false,error:"Game not found."});
+        const comments=(await firebaseAdmin.database().ref("gameComments/"+id).get()).val()||{};
+        return res.set("Cache-Control","no-store").json({success:true,comments});
+    }catch(error){return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not load comments."});}
+});
 app.post("/games/:gameId/comments", async (req,res) => {
     try {
         const user=await getBearerUser(req), id=String(req.params.gameId||""), text=String(req.body?.text||"").trim();
