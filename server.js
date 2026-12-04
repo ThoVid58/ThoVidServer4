@@ -1713,6 +1713,30 @@ async function getBearerUser(req) {
     return firebaseAdmin.auth().verifyIdToken(match[1]);
 }
 
+// Profile picture changes are checked on the server so the Premium GIF rule
+// cannot be bypassed by editing the browser UI.
+app.post("/profile/update-picture", async (req,res) => {
+    try {
+        const user=await getBearerUser(req);
+        const channelId=String(req.body?.channelId||"").trim();
+        const profilePic=String(req.body?.profilePic||"").trim();
+        if(!/^[A-Za-z0-9_-]{1,128}$/.test(channelId))return res.status(400).json({success:false,error:"A valid channel is required."});
+        if(!profilePic||profilePic.length>2048)return res.status(400).json({success:false,error:"Enter a valid profile picture URL."});
+        let parsed;
+        try{parsed=new URL(profilePic);}catch(_){return res.status(400).json({success:false,error:"Enter a valid profile picture URL."});}
+        if(!["http:","https:"].includes(parsed.protocol))return res.status(400).json({success:false,error:"Profile pictures must use HTTP or HTTPS."});
+        const channelRef=firebaseAdmin.database().ref("channels/"+channelId);
+        const channel=(await channelRef.get()).val();
+        if(!channel||String(channel.ownerId||"")!==String(user.uid))return res.status(403).json({success:false,error:"Only the channel owner can change this profile picture."});
+        if(/\.gif$/i.test(parsed.pathname)&&!(await requireActivePremium(user.uid)))return res.status(403).json({success:false,error:"Animated GIF profile pictures require active ThoVid Premium."});
+        await channelRef.update({profilePic});
+        return res.json({success:true,message:"Profile picture updated."});
+    }catch(error){
+        console.error("PROFILE PICTURE UPDATE ERROR:",error.message);
+        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not update profile picture."});
+    }
+});
+
 // -------------------- THOVID GAMES --------------------
 // Single-file HTML games are stored privately in Google Drive and served in a CSP sandbox.
 async function getThoVidGamesFolder() {
