@@ -1840,6 +1840,54 @@ app.post("/games/:gameId/comments", async (req,res) => {
         return res.status(201).json({success:true,id:ref.key,comment});
     } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not post comment."}); }
 });
+
+app.post("/games/:gameId/ban-delete", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        const moderator=await getBearerUser(req);
+        if (!(await isAuthorizedMediaDeleter(moderator))) {
+            return res.status(403).json({success:false,error:"Moderator access required."});
+        }
+
+        const id=String(req.params.gameId||"").trim();
+        if (!/^[a-f0-9]{32}$/i.test(id)) {
+            return res.status(400).json({success:false,error:"Invalid game ID."});
+        }
+
+        const db=firebaseAdmin.database();
+        const gameRef=db.ref("games/"+id);
+        const gameSnap=await gameRef.get();
+        if (!gameSnap.exists()) return res.status(404).json({success:false,error:"Game record was not found."});
+        const game=gameSnap.val()||{};
+        const driveFileId=String(game.driveFileId||"").trim();
+
+        // Verify the Drive file belongs to this exact ThoVid game before deleting it.
+        if (driveFileId) {
+            if (!validFileId(driveFileId)) return res.status(409).json({success:false,error:"The game's Google Drive file ID is invalid; Firebase data was kept safe."});
+            const d=await getDrive();
+            try {
+                const meta=(await d.files.get({fileId:driveFileId,fields:"id,appProperties"})).data;
+                if (String(meta.appProperties?.thovidGameId||"")!==id) {
+                    return res.status(409).json({success:false,error:"The Google Drive file could not be verified as belonging to this game; nothing was deleted."});
+                }
+                await d.files.delete({fileId:driveFileId});
+            } catch(error) {
+                if (statusOf(error)!==404) throw error;
+                // A missing Drive file is already deleted; continue cleaning its database records.
+            }
+        }
+
+        // The ThoVid Games folder is shared by all games, so delete only this game's file.
+        const updates={};
+        for (const path of ["games/"+id,"gameViews/"+id,"gameVotes/"+id,"gameComments/"+id]) updates[path]=null;
+        await db.ref().update(updates);
+
+        return res.set("Cache-Control","no-store").json({success:true,deleted:true,driveFileDeleted:!!driveFileId,gameId:id});
+    } catch(error) {
+        console.error("THOVID GAME BAN/DELETE ERROR:",error.message);
+        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not ban and delete this game."});
+    }
+});
 // -------------------- END THOVID GAMES --------------------
 
 // Account deletion is a two-stage, owner-authenticated operation.
