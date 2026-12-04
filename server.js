@@ -1746,6 +1746,10 @@ async function getThoVidGamesFolder() {
     const created = await d.files.create({ requestBody:{name:"ThoVid Games",mimeType:"application/vnd.google-apps.folder"}, fields:"id,name" });
     return created.data.id;
 }
+function validThoVidGameId(id) {
+    // Support both UUID-style IDs and legacy Firebase push IDs.
+    return /^[A-Za-z0-9_-]{1,128}$/.test(String(id || ""));
+}
 async function requireActivePremium(uid) {
     const entitlement=(await firebaseAdmin.database().ref("premiumEntitlements/"+uid).get()).val();
     return !!entitlement && entitlement.active===true && Number(entitlement.expiresAt||0)>Date.now();
@@ -1784,7 +1788,7 @@ app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
 app.get("/games/:gameId/play", async (req,res) => {
     try {
         const id=String(req.params.gameId||"");
-        if(!/^[a-f0-9]{32}$/i.test(id)) return res.status(400).send("Invalid game ID.");
+        if(!validThoVidGameId(id)) return res.status(400).send("Invalid game ID.");
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
         if(!game||game.status!=="published"||!game.driveFileId) return res.status(404).send("Game not found.");
         const upstream=await (await getDrive()).files.get({fileId:game.driveFileId,alt:"media"},{responseType:"stream"});
@@ -1850,7 +1854,7 @@ app.post("/games/:gameId/ban-delete", async (req,res) => {
         }
 
         const id=String(req.params.gameId||"").trim();
-        if (!/^[a-f0-9]{32}$/i.test(id)) {
+        if (!validThoVidGameId(id)) {
             return res.status(400).json({success:false,error:"Invalid game ID."});
         }
 
@@ -1895,7 +1899,7 @@ app.delete("/games/:gameId", async (req,res) => {
         const user=await getBearerUser(req);
         if (!(await requireActivePremium(user.uid))) return res.status(403).json({success:false,error:"An active ThoVid Premium membership is required to delete your published games."});
         const id=String(req.params.gameId||"").trim();
-        if (!/^[a-f0-9]{32}$/i.test(id)) return res.status(400).json({success:false,error:"Invalid game ID."});
+        if (!validThoVidGameId(id)) return res.status(400).json({success:false,error:"Invalid game ID."});
         const db=firebaseAdmin.database(), gameRef=db.ref("games/"+id), snap=await gameRef.get();
         if (!snap.exists()) return res.status(404).json({success:false,error:"Game not found."});
         const game=snap.val()||{};
