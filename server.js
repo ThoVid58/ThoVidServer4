@@ -1569,25 +1569,59 @@ app.post("/premium/admin-grant", async (req, res) => {
         }
         if (!uid) return res.status(404).json({ success: false, error: "Could not find a ThoVid user for that email or channel." });
 
+        const durationDays = Number(req.body?.durationDays ?? 30);
+        if (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > 3650) {
+            return res.status(400).json({ success: false, error: "Premium duration must be between 1 and 3650 days." });
+        }
         const now = Date.now();
+        const expiresAt = now + durationDays * 24 * 60 * 60 * 1000;
         const record = {
             active: true,
             status: "ACTIVE",
             source: "manual-payment",
-            plan: "30-day",
-            durationDays: 30,
+            plan: durationDays + "-day",
+            durationDays,
             startedAt: now,
-            expiresAt: now + PREMIUM_DURATION_MS,
-            expiresAtISO: new Date(now + PREMIUM_DURATION_MS).toISOString(),
+            expiresAt,
+            expiresAtISO: new Date(expiresAt).toISOString(),
             grantedBy: admin.uid,
             updatedAt: now
         };
         await db.ref(`premiumEntitlements/${uid}`).set(record);
-        res.set("Cache-Control", "no-store").json({ success: true, uid, premium: record, message: "Premium granted for 30 days." });
+        res.set("Cache-Control", "no-store").json({ success: true, uid, premium: record, message: "Premium granted for " + durationDays + " days." });
     } catch (error) {
         console.error("PREMIUM ADMIN GRANT ERROR:", error.message);
         res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
             .json({ success: false, error: error.message || "Could not grant Premium." });
+    }
+});
+
+// Administrator can set an exact Premium expiry date for an existing account.
+app.post("/premium/admin-update-expiry", async (req, res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({ success:false, error:"Firebase Admin is not configured." });
+        const admin = await getBearerUser(req);
+        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
+            return res.status(403).json({ success:false, error:"ThoVid administrator access required." });
+        }
+        const uid = String(req.body?.uid || "").trim();
+        const expiresAt = Number(req.body?.expiresAt);
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return res.status(400).json({ success:false, error:"A valid account UID is required." });
+        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() || expiresAt > Date.now() + 10 * 365 * 24 * 60 * 60 * 1000) {
+            return res.status(400).json({ success:false, error:"Choose a future expiry date within the next 10 years." });
+        }
+        const entitlementRef = firebaseAdmin.database().ref("premiumEntitlements/" + uid);
+        const snapshot = await entitlementRef.get();
+        if (!snapshot.exists()) return res.status(404).json({ success:false, error:"This account does not have a Premium entitlement yet. Grant Premium first." });
+        const existing = snapshot.val() || {}, now = Date.now();
+        const durationDays = existing.startedAt ? Math.max(1, Math.ceil((expiresAt - Number(existing.startedAt)) / 86400000)) : Math.max(1, Math.ceil((expiresAt - now) / 86400000));
+        const record = { ...existing, active:true, status:"ACTIVE", expiresAt, expiresAtISO:new Date(expiresAt).toISOString(), durationDays, updatedAt:now, expiryUpdatedBy:admin.uid };
+        await entitlementRef.set(record);
+        res.set("Cache-Control","no-store").json({ success:true, uid, premium:record, message:"Premium expiry date updated." });
+    } catch (error) {
+        console.error("PREMIUM ADMIN UPDATE EXPIRY ERROR:", error.message);
+        res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
+            .json({ success:false, error:error.message || "Could not update Premium expiry." });
     }
 });
 
