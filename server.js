@@ -1761,6 +1761,10 @@ app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
         if (description.length>3000) return res.status(400).json({success:false,error:"Description must be 3,000 characters or fewer."});
         if (!req.file || !/\.html?$/i.test(req.file.originalname||"")) return res.status(400).json({success:false,error:"Upload one .html or .htm game file (20 MB maximum)."});
         if (thumbnail && (!/^https:\/\//i.test(thumbnail) || thumbnail.length>1500)) return res.status(400).json({success:false,error:"Thumbnail must be an HTTPS image URL."});
+        const channelsSnap=await firebaseAdmin.database().ref("channels").get();
+        const channelEntry=Object.entries(channelsSnap.val()||{}).find(([,channel])=>channel&&String(channel.ownerId||"")===String(user.uid));
+        const channelId=channelEntry?String(channelEntry[0]):"";
+        const channelName=channelEntry?String(channelEntry[1].name||"ThoVid creator").trim().slice(0,80):"ThoVid creator";
         const gameId=crypto.randomUUID().replace(/-/g,""), d=await getDrive(), folderId=await getThoVidGamesFolder(), body=new PassThrough();
         body.end(req.file.buffer);
         const created=await d.files.create({
@@ -1768,7 +1772,7 @@ app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
             media:{mimeType:"text/html",body},fields:"id"
         });
         driveFileId=created.data.id;
-        const game={title,name:title,description,thumbnail,ownerId:user.uid,creatorName:String(user.name||user.email||"ThoVid creator").slice(0,80),driveFileId,createdAt:Date.now(),status:"published",views:0,likes:0,dislikes:0};
+        const game={title,name:title,description,thumbnail,ownerId:user.uid,channelId,channelName,creatorName:channelName,driveFileId,createdAt:Date.now(),status:"published",views:0,likes:0,dislikes:0};
         await firebaseAdmin.database().ref("games/"+gameId).set(game);
         return res.status(201).json({success:true,gameId,game});
     } catch(error) {
