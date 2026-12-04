@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { pipeline } = require("stream");
+const { PassThrough } = require("stream");
 const { promisify } = require("util");
 const { spawn } = require("child_process");
 const ffmpegPath = require("ffmpeg-static");
@@ -133,6 +134,8 @@ const upload = multer({
         parts: 12
     }
 });
+
+const gameUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 1 } });
 
 function cleanup(file) {
     if (!file) return;
@@ -1709,6 +1712,97 @@ async function getBearerUser(req) {
     if (!match) throw new Error("Sign in is required.");
     return firebaseAdmin.auth().verifyIdToken(match[1]);
 }
+
+// -------------------- THOVID GAMES --------------------
+// Single-file HTML games are stored privately in Google Drive and served in a CSP sandbox.
+async function getThoVidGamesFolder() {
+    const d = await getDrive();
+    const found = await d.files.list({ q: "name='ThoVid Games' and mimeType='application/vnd.google-apps.folder' and trashed=false", spaces:"drive", fields:"files(id,name)", pageSize:10 });
+    if (found.data.files?.length) return found.data.files[0].id;
+    const created = await d.files.create({ requestBody:{name:"ThoVid Games",mimeType:"application/vnd.google-apps.folder"}, fields:"id,name" });
+    return created.data.id;
+}
+async function requireActivePremium(uid) {
+    const entitlement=(await firebaseAdmin.database().ref("premiumEntitlements/"+uid).get()).val();
+    return !!entitlement && entitlement.active===true && Number(entitlement.expiresAt||0)>Date.now();
+}
+app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
+    let driveFileId=null;
+    try {
+        const user=await getBearerUser(req);
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Game publishing is temporarily unavailable."});
+        if (!(await requireActivePremium(user.uid))) return res.status(403).json({success:false,error:"An active ThoVid Premium membership is required to upload games."});
+        const title=String(req.body?.title||"").trim(), description=String(req.body?.description||"").trim(), thumbnail=String(req.body?.thumbnail||"").trim();
+        if (!title || title.length>100) return res.status(400).json({success:false,error:"Game title is required and must be 100 characters or fewer."});
+        if (description.length>3000) return res.status(400).json({success:false,error:"Description must be 3,000 characters or fewer."});
+        if (!req.file || !/\.html?$/i.test(req.file.originalname||"")) return res.status(400).json({success:false,error:"Upload one .html or .htm game file (20 MB maximum)."});
+        if (thumbnail && (!/^https:\/\//i.test(thumbnail) || thumbnail.length>1500)) return res.status(400).json({success:false,error:"Thumbnail must be an HTTPS image URL."});
+        const gameId=crypto.randomUUID().replace(/-/g,""), d=await getDrive(), folderId=await getThoVidGamesFolder(), body=new PassThrough();
+        body.end(req.file.buffer);
+        const created=await d.files.create({
+            requestBody:{name:"index.html",mimeType:"text/html",parents:[folderId],appProperties:{thovidGameId:gameId,thovidGameOwner:user.uid}},
+            media:{mimeType:"text/html",body},fields:"id"
+        });
+        driveFileId=created.data.id;
+        const game={title,name:title,description,thumbnail,ownerId:user.uid,creatorName:String(user.name||user.email||"ThoVid creator").slice(0,80),driveFileId,createdAt:Date.now(),status:"published",views:0,likes:0,dislikes:0};
+        await firebaseAdmin.database().ref("games/"+gameId).set(game);
+        return res.status(201).json({success:true,gameId,game});
+    } catch(error) {
+        if(driveFileId){try{await (await getDrive()).files.delete({fileId:driveFileId});}catch(cleanupError){console.error("Game upload cleanup:",cleanupError.message);}}
+        console.error("THOVID GAME UPLOAD ERROR:",error.message);
+        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not upload game."});
+    }
+});
+app.get("/games/:gameId/play", async (req,res) => {
+    try {
+        const id=String(req.params.gameId||"");
+        if(!/^[a-f0-9]{32}$/i.test(id)) return res.status(400).send("Invalid game ID.");
+        const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
+        if(!game||game.status!=="published"||!game.driveFileId) return res.status(404).send("Game not found.");
+        const upstream=await (await getDrive()).files.get({fileId:game.driveFileId,alt:"media"},{responseType:"stream"});
+        res.set({"Content-Type":"text/html; charset=utf-8","Content-Security-Policy":"sandbox allow-scripts allow-forms allow-pointer-lock allow-popups; default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors https://thovid58.github.io","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Cache-Control":"no-store"});
+        upstream.data.on("error",error=>{console.error("Game stream:",error.message);if(!res.headersSent)res.status(502);res.end();});
+        upstream.data.pipe(res);
+    } catch(error) { console.error("THOVID GAME PLAY ERROR:",error.message);if(!res.headersSent)res.status(500).send("Could not load this game."); }
+});
+app.post("/games/:gameId/view", async (req,res) => {
+    try {
+        const user=await getBearerUser(req), id=String(req.params.gameId||""), gameRef=firebaseAdmin.database().ref("games/"+id);
+        const game=(await gameRef.get()).val();
+        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        const viewRef=firebaseAdmin.database().ref("gameViews/"+id+"/"+user.uid), existing=await viewRef.get();
+        if(!existing.exists()){await viewRef.set(Date.now());await gameRef.child("views").transaction(v=>(Number(v)||0)+1);}
+        return res.json({success:true});
+    } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not record view."}); }
+});
+app.post("/games/:gameId/vote", async (req,res) => {
+    try {
+        const user=await getBearerUser(req), id=String(req.params.gameId||""), vote=String(req.body?.vote||"");
+        if(!["like","dislike","none"].includes(vote)) return res.status(400).json({success:false,error:"Vote must be like, dislike, or none."});
+        const gameRef=firebaseAdmin.database().ref("games/"+id), game=(await gameRef.get()).val();
+        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        const voteRef=firebaseAdmin.database().ref("gameVotes/"+id+"/"+user.uid);
+        const oldSnap=await voteRef.get(), old=oldSnap.val()||null, next=vote==="none"?null:vote;
+        if(old!==next){
+            if(next===null) await voteRef.remove(); else await voteRef.set(next);
+            const dl=(next==="like"?1:0)-(old==="like"?1:0), dd=(next==="dislike"?1:0)-(old==="dislike"?1:0);
+            await gameRef.transaction(g=>{if(!g)return g;g.likes=Math.max(0,(Number(g.likes)||0)+dl);g.dislikes=Math.max(0,(Number(g.dislikes)||0)+dd);return g;});
+        }
+        return res.json({success:true,vote:next});
+    } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not save vote."}); }
+});
+app.post("/games/:gameId/comments", async (req,res) => {
+    try {
+        const user=await getBearerUser(req), id=String(req.params.gameId||""), text=String(req.body?.text||"").trim();
+        if(!text||text.length>1000) return res.status(400).json({success:false,error:"Comment must be 1–1,000 characters."});
+        const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
+        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        const comment={uid:user.uid,author:String(user.name||user.email||"ThoVid user").slice(0,80),text,createdAt:Date.now()};
+        const ref=firebaseAdmin.database().ref("gameComments/"+id).push();await ref.set(comment);
+        return res.status(201).json({success:true,id:ref.key,comment});
+    } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not post comment."}); }
+});
+// -------------------- END THOVID GAMES --------------------
 
 // Account deletion is a two-stage, owner-authenticated operation.
 // Each upload server deletes ONLY its own Drive files. A database marker ensures
