@@ -44,7 +44,8 @@ const SCOPES = [
 ];
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
-const MAX_CONCURRENT_UPLOADS = 1;
+// Allow two uploads at once while keeping FFmpeg/Drive work bounded on Render.
+const MAX_CONCURRENT_UPLOADS = 2;
 
 const pipelineAsync = promisify(pipeline);
 
