@@ -181,6 +181,57 @@ function probeVideoStreams(inputPath) {
     });
 }
 
+// Check the top-level ISO-BMFF atoms so an already browser-compatible MP4
+// with its moov metadata before mdat can skip an unnecessary FFmpeg rewrite.
+function hasFastStartMp4(filePath) {
+    let fd;
+    try {
+        const fileSize = fs.statSync(filePath).size;
+        fd = fs.openSync(filePath, "r");
+        let offset = 0;
+        let moovOffset = -1;
+        let mdatOffset = -1;
+        const header = Buffer.alloc(16);
+
+        while (offset + 8 <= fileSize) {
+            const bytesRead = fs.readSync(fd, header, 0, 8, offset);
+            if (bytesRead !== 8) break;
+
+            let atomSize = header.readUInt32BE(0);
+            const atomType = header.toString("ascii", 4, 8);
+            let headerSize = 8;
+
+            if (atomSize === 1) {
+                const extendedRead = fs.readSync(fd, header, 8, 8, offset + 8);
+                if (extendedRead !== 8) break;
+                const extendedSize = header.readBigUInt64BE(8);
+                if (extendedSize > BigInt(Number.MAX_SAFE_INTEGER)) break;
+                atomSize = Number(extendedSize);
+                headerSize = 16;
+            } else if (atomSize === 0) {
+                atomSize = fileSize - offset;
+            }
+
+            if (atomSize < headerSize || offset + atomSize > fileSize) break;
+            if (atomType === "moov") moovOffset = offset;
+            if (atomType === "mdat") {
+                mdatOffset = offset;
+                break;
+            }
+            offset += atomSize;
+        }
+
+        return moovOffset >= 0 && mdatOffset >= 0 && moovOffset < mdatOffset;
+    } catch (error) {
+        console.warn("Could not inspect MP4 fast-start metadata:", error.message);
+        return false;
+    } finally {
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch {}
+        }
+    }
+}
+
 function runFfmpeg(args, outputPath, mode) {
     return new Promise((resolve, reject) => {
         const child = spawn(ffmpegPath, args, {
@@ -239,8 +290,22 @@ async function convertVideoToMp4(inputPath) {
         Math.max(streams.width, streams.height) <= 1920 &&
         !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
 
-    // Even compatible sources are remuxed to put MP4 metadata at the front,
-    // making playback and seeking work reliably with HTTP byte-range requests.
+    // A fast-start MP4 already has its playback metadata at the front.
+    // Keep it as-is: skipping FFmpeg avoids a full extra read/write pass.
+    if (
+        browserCompatible &&
+        path.extname(inputPath).toLowerCase() === ".mp4" &&
+        hasFastStartMp4(inputPath)
+    ) {
+        console.log("VIDEO PROCESSING COMPLETE:", {
+            mode: "compatible-mp4-passthrough",
+            seconds: Math.round((Date.now() - processingStartedAt) / 1000)
+        });
+        return inputPath;
+    }
+
+    // Other compatible sources are remuxed (without re-encoding) to put MP4
+    // metadata at the front for reliable playback and byte-range seeking.
     if (browserCompatible) {
         try {
             await runFfmpeg([
@@ -321,6 +386,7 @@ function uploadGate(req, res, next) {
     }
 
     activeUploads++;
+    req.thovidUploadStartedAt = Date.now();
 
     let released = false;
 
@@ -735,6 +801,15 @@ app.post(
 
             localVideo = videoFile.path;
             localThumbnail = thumbnailFile?.path || null;
+
+            console.log("UPLOAD RECEIVED:", {
+                uploadId: String(req.body.uploadId || "pending"),
+                receiveSeconds: req.thovidUploadStartedAt
+                    ? Math.round((Date.now() - req.thovidUploadStartedAt) / 1000)
+                    : null,
+                videoBytes: Number(videoFile.size) || 0,
+                thumbnailBytes: Number(thumbnailFile?.size) || 0
+            });
 
             uploadId = safeUploadId(req.body.uploadId);
             rememberUploadState(uploadId, { status: "processing" });
