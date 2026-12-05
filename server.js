@@ -1607,15 +1607,63 @@ app.get("/thovid-ads/my-requests",async(req,res)=>{
     try{const user=await getBearerUser(req);const all=(await firebaseAdmin.database().ref("thovidAdRequests").get()).val()||{};const requests=Object.entries(all).filter(([,v])=>v&&v.ownerId===user.uid).map(([id,v])=>({id,...v})).sort((a,b)=>b.createdAt-a.createdAt);res.set("Cache-Control","no-store").json({success:true,requests});}
     catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message});}
 });
+async function removeUnavailableThoVidAds(){
+    const db=firebaseAdmin.database();
+    const [adsSnap,videosSnap,channelsSnap]=await Promise.all([
+        db.ref("siteContent/thovidAds").get(),db.ref("videos").get(),db.ref("channels").get()
+    ]);
+    const ads=adsSnap.val()||{},videos=videosSnap.val()||{},channels=channelsSnap.val()||{};
+    const updates={};
+    for(const [id,ad] of Object.entries(ads)){
+        if(!ad||ad.active!==true)continue;
+        const video=videos[ad.videoId];
+        let unavailable=!video||video.terminated===true||video.banned===true;
+        const channelId=String(ad.channelId||video?.channelId||"");
+        if(!unavailable&&channelId){
+            const channel=channels[channelId];
+            unavailable=!channel||channel.terminated===true||channel.banned===true;
+        }
+        if(unavailable||Number(ad.expiresAt||0)<=Date.now()){
+            updates["siteContent/thovidAds/"+id+"/active"]=false;
+            updates["siteContent/thovidAds/"+id+"/removedAt"]=Date.now();
+            updates["siteContent/thovidAds/"+id+"/removeReason"]=unavailable?"VIDEO_OR_CHANNEL_UNAVAILABLE":"EXPIRED";
+            if(ad.requestId)updates["thovidAdRequests/"+ad.requestId+"/status"]=unavailable?"REMOVED":"EXPIRED";
+        }
+    }
+    if(Object.keys(updates).length)await db.ref().update(updates);
+    const remaining=Object.entries(ads).filter(([id,ad])=>ad&&ad.active===true&&!Object.keys(updates).some(path=>path==="siteContent/thovidAds/"+id+"/active")).map(([id,ad])=>({id,...ad}));
+    return remaining;
+}
 app.get("/thovid-ads/admin-list",async(req,res)=>{
-    try{const admin=await getBearerUser(req);if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const all=(await firebaseAdmin.database().ref("thovidAdRequests").get()).val()||{};const requests=Object.entries(all).map(([id,v])=>({id,...v})).filter(v=>v&&v.status!=="CANCELLED").sort((a,b)=>b.createdAt-a.createdAt);res.set("Cache-Control","no-store").json({success:true,requests});}
-    catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message});}
+    try{
+        const admin=await getBearerUser(req);
+        if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});
+        const db=firebaseAdmin.database();
+        const [requestsSnap,activeAds]=await Promise.all([db.ref("thovidAdRequests").get(),removeUnavailableThoVidAds()]);
+        const requests=Object.entries(requestsSnap.val()||{}).map(([id,v])=>({id,...v})).filter(v=>v&&v.status!=="CANCELLED").sort((a,b)=>b.createdAt-a.createdAt);
+        res.set("Cache-Control","no-store").json({success:true,requests,activeAds});
+    }catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message});}
+});
+app.post("/thovid-ads/admin-remove",async(req,res)=>{
+    try{
+        const admin=await getBearerUser(req);
+        if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});
+        const adId=String(req.body?.adId||"").trim();
+        if(!/^[A-Za-z0-9_-]{1,128}$/.test(adId))return res.status(400).json({success:false,error:"Invalid ad ID."});
+        const db=firebaseAdmin.database(),adRef=db.ref("siteContent/thovidAds/"+adId),ad=(await adRef.get()).val();
+        if(!ad)return res.status(404).json({success:false,error:"Ad not found."});
+        await adRef.update({active:false,removedAt:Date.now(),removedBy:admin.uid,removeReason:"ADMIN_REMOVED"});
+        if(ad.requestId)await db.ref("thovidAdRequests/"+ad.requestId).update({status:"REMOVED",removedAt:Date.now(),removedBy:admin.uid});
+        res.set("Cache-Control","no-store").json({success:true,message:"Ad removed from ThoVid."});
+    }catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not remove ad."});}
 });
 async function activateThoVidAd(videoId,hours,requestId,adminUid){
     const priceByHours={5:0.25,10:0.50,15:0.75,20:1.00};if(!priceByHours[hours])throw new Error("Invalid promotion duration.");
-    const db=firebaseAdmin.database(),video=(await db.ref("videos/"+videoId).get()).val();if(!video||video.terminated)throw new Error("Video not found or unavailable.");
+    const db=firebaseAdmin.database(),video=(await db.ref("videos/"+videoId).get()).val();if(!video||video.terminated||video.banned)throw new Error("Video not found or unavailable.");
+    const channelId=String(video.channelId||"");
+    if(channelId){const channel=(await db.ref("channels/"+channelId).get()).val();if(!channel||channel.terminated||channel.banned)throw new Error("The video's channel is unavailable.");}
     const now=Date.now(),id=crypto.randomUUID().replace(/-/g,"");
-    const ad={videoId,title:String(video.title||"Untitled").slice(0,150),ownerId:String(video.ownerId||""),hours,priceCad:priceByHours[hours],active:true,startedAt:now,expiresAt:now+hours*60*60*1000,activatedBy:adminUid,requestId:requestId||""};
+    const ad={videoId,channelId,title:String(video.title||"Untitled").slice(0,150),ownerId:String(video.ownerId||""),hours,priceCad:priceByHours[hours],active:true,startedAt:now,expiresAt:now+hours*60*60*1000,activatedBy:adminUid,requestId:requestId||""};
     await db.ref("siteContent/thovidAds/"+id).set(ad);
     if(requestId)await db.ref("thovidAdRequests/"+requestId).update({status:"ACTIVE",adId:id,activatedAt:now,activatedBy:adminUid});
     return ad;
