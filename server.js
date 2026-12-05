@@ -46,7 +46,7 @@ const SCOPES = [
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 // Requests are queued FIFO; active concurrency adapts to available container memory.
-const MAX_CONCURRENT_UPLOADS = 3;
+const MAX_CONCURRENT_UPLOADS = 2;
 const uploadQueue = [];
 const uploadQueueStates = new Map();
 
@@ -445,6 +445,14 @@ function uploadGate(req, res, next) {
     const id = String(req.headers["x-thovid-upload-id"] || crypto.randomUUID()).slice(0, 120);
     req.thovidUploadQueueId = id;
     const item = { id, req, res, next, queuedAt: Date.now(), cancelled: false, released: false };
+    // Keep queue-status memory bounded on long-running instances.
+    if (uploadQueueStates.size > 1000) {
+        const cutoff = Date.now() - 60 * 60 * 1000;
+        for (const [oldId, oldState] of uploadQueueStates) {
+            if (oldState.updatedAt < cutoff || uploadQueueStates.size > 900) uploadQueueStates.delete(oldId);
+            if (uploadQueueStates.size <= 900) break;
+        }
+    }
     uploadQueueStates.set(id, {
         status: "queued",
         position: uploadQueue.length + 1,
