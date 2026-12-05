@@ -1588,6 +1588,46 @@ app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
 const PREMIUM_ADMIN_EMAIL = "thomaxthan4@gmail.com";
 const PREMIUM_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 
+// ThoVid Ads: creator requests and administrator-controlled homepage promotion.
+app.post("/thovid-ads/request", async (req,res) => {
+    try {
+        const user=await getBearerUser(req);
+        if(!firebaseAdminReady)return res.status(503).json({success:false,error:"Ads service is unavailable."});
+        const videoId=String(req.body?.videoId||"").trim(),hours=Number(req.body?.hours);
+        const priceByHours={5:0.25,10:0.50,15:0.75,20:1.00};
+        if(!/^[A-Za-z0-9_-]{1,128}$/.test(videoId)||!priceByHours[hours])return res.status(400).json({success:false,error:"Choose a valid video and promotion duration."});
+        const db=firebaseAdmin.database(),video=(await db.ref("videos/"+videoId).get()).val();
+        if(!video||String(video.ownerId||"")!==String(user.uid)||video.terminated)return res.status(403).json({success:false,error:"You can only promote your own published videos."});
+        const id=crypto.randomUUID().replace(/-/g,""),now=Date.now();
+        await db.ref("thovidAdRequests/"+id).set({videoId,videoTitle:String(video.title||"Untitled").slice(0,150),ownerId:user.uid,email:String(user.email||""),channelName:String(video.channelName||""),hours,priceCad:priceByHours[hours],status:"PENDING_PAYMENT",createdAt:now});
+        return res.status(201).json({success:true,requestId:id,message:"Ad request submitted. It will begin after your mailed payment is received and verified."});
+    }catch(error){return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not submit ad request."});}
+});
+app.get("/thovid-ads/my-requests",async(req,res)=>{
+    try{const user=await getBearerUser(req);const all=(await firebaseAdmin.database().ref("thovidAdRequests").get()).val()||{};const requests=Object.entries(all).filter(([,v])=>v&&v.ownerId===user.uid).map(([id,v])=>({id,...v})).sort((a,b)=>b.createdAt-a.createdAt);res.set("Cache-Control","no-store").json({success:true,requests});}
+    catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message});}
+});
+app.get("/thovid-ads/admin-list",async(req,res)=>{
+    try{const admin=await getBearerUser(req);if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const all=(await firebaseAdmin.database().ref("thovidAdRequests").get()).val()||{};const requests=Object.entries(all).map(([id,v])=>({id,...v})).filter(v=>v&&v.status!=="CANCELLED").sort((a,b)=>b.createdAt-a.createdAt);res.set("Cache-Control","no-store").json({success:true,requests});}
+    catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message});}
+});
+async function activateThoVidAd(videoId,hours,requestId,adminUid){
+    const priceByHours={5:0.25,10:0.50,15:0.75,20:1.00};if(!priceByHours[hours])throw new Error("Invalid promotion duration.");
+    const db=firebaseAdmin.database(),video=(await db.ref("videos/"+videoId).get()).val();if(!video||video.terminated)throw new Error("Video not found or unavailable.");
+    const now=Date.now(),id=crypto.randomUUID().replace(/-/g,"");
+    const ad={videoId,title:String(video.title||"Untitled").slice(0,150),ownerId:String(video.ownerId||""),hours,priceCad:priceByHours[hours],active:true,startedAt:now,expiresAt:now+hours*60*60*1000,activatedBy:adminUid,requestId:requestId||""};
+    await db.ref("siteContent/thovidAds/"+id).set(ad);
+    if(requestId)await db.ref("thovidAdRequests/"+requestId).update({status:"ACTIVE",adId:id,activatedAt:now,activatedBy:adminUid});
+    return ad;
+}
+app.post("/thovid-ads/admin-activate",async(req,res)=>{
+    try{const admin=await getBearerUser(req);if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const requestId=String(req.body?.requestId||"");const ref=firebaseAdmin.database().ref("thovidAdRequests/"+requestId),request=(await ref.get()).val();if(!request||request.status!=="PENDING_PAYMENT")return res.status(404).json({success:false,error:"Pending ad request not found."});const ad=await activateThoVidAd(request.videoId,Number(request.hours),requestId,admin.uid);return res.json({success:true,ad});}
+    catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not activate ad."});}
+});
+app.post("/thovid-ads/admin-add",async(req,res)=>{
+    try{const admin=await getBearerUser(req);if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const videoId=String(req.body?.videoId||"");const hours=Number(req.body?.hours);const ad=await activateThoVidAd(videoId,hours,"",admin.uid);return res.json({success:true,ad});}
+    catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not activate ad."});}
+});
 app.get("/premium/config", (req, res) => {
     res.set("Cache-Control", "no-store").json({
         configured: true,
