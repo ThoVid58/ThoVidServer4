@@ -12,6 +12,7 @@ const ffmpegPath = require("ffmpeg-static");
 const { google } = require("googleapis");
 const { authenticate } = require("@google-cloud/local-auth");
 const http = require("http");
+const os = require("os");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
@@ -44,8 +45,10 @@ const SCOPES = [
 ];
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
-// Allow two uploads at once while keeping FFmpeg/Drive work bounded on Render.
-const MAX_CONCURRENT_UPLOADS = 2;
+// Requests are queued FIFO; active concurrency adapts to available container memory.
+const MAX_CONCURRENT_UPLOADS = 3;
+const uploadQueue = [];
+const uploadQueueStates = new Map();
 
 const pipelineAsync = promisify(pipeline);
 
@@ -378,33 +381,86 @@ function safeUploadId(value) {
         : crypto.randomUUID();
 }
 
-function uploadGate(req, res, next) {
-    if (activeUploads >= MAX_CONCURRENT_UPLOADS) {
-        return res.status(429).json({
-            success: false,
-            error: "The upload server is busy. Please try again shortly."
+function getUploadMemoryRatio() {
+    try {
+        const current = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim());
+        const maximumText = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
+        const maximum = maximumText === "max" ? 0 : Number(maximumText);
+        if (Number.isFinite(current) && Number.isFinite(maximum) && maximum > 0) {
+            return current / maximum;
+        }
+    } catch {}
+    return 0;
+}
+
+function getAdaptiveUploadLimit() {
+    const memoryRatio = getUploadMemoryRatio();
+    // Never start another expensive upload while the container is under pressure.
+    if (memoryRatio >= 0.78) return 1;
+    if (memoryRatio >= 0.62) return 2;
+    return MAX_CONCURRENT_UPLOADS;
+}
+
+function refreshUploadQueuePositions() {
+    uploadQueue.forEach((item, index) => {
+        uploadQueueStates.set(item.id, {
+            status: "queued",
+            position: index + 1,
+            activeUploads,
+            capacity: getAdaptiveUploadLimit(),
+            updatedAt: Date.now()
         });
+    });
+}
+
+function pumpUploadQueue() {
+    while (uploadQueue.length && activeUploads < getAdaptiveUploadLimit()) {
+        const item = uploadQueue.shift();
+        if (item.cancelled || item.res.destroyed || item.req.aborted) continue;
+        activeUploads++;
+        item.req.thovidUploadStartedAt = Date.now();
+        item.req.thovidQueueWaitMs = Date.now() - item.queuedAt;
+        uploadQueueStates.set(item.id, {
+            status: "uploading",
+            position: 0,
+            activeUploads,
+            capacity: getAdaptiveUploadLimit(),
+            updatedAt: Date.now()
+        });
+        item.req.releaseUploadGate = () => {
+            if (item.released) return;
+            item.released = true;
+            activeUploads = Math.max(0, activeUploads - 1);
+            pumpUploadQueue();
+        };
+        item.res.once("finish", item.req.releaseUploadGate);
+        item.res.once("close", item.req.releaseUploadGate);
+        item.req.once("aborted", item.req.releaseUploadGate);
+        item.next();
     }
+    refreshUploadQueuePositions();
+}
 
-    activeUploads++;
-    req.thovidUploadStartedAt = Date.now();
-
-    let released = false;
-
-    const release = () => {
-        if (released) return;
-
-        released = true;
-        activeUploads = Math.max(0, activeUploads - 1);
-    };
-
-    req.releaseUploadGate = release;
-
-    res.once("finish", release);
-    res.once("close", release);
-    req.once("aborted", release);
-
-    next();
+function uploadGate(req, res, next) {
+    const id = String(req.headers["x-thovid-upload-id"] || crypto.randomUUID()).slice(0, 120);
+    req.thovidUploadQueueId = id;
+    const item = { id, req, res, next, queuedAt: Date.now(), cancelled: false, released: false };
+    uploadQueueStates.set(id, {
+        status: "queued",
+        position: uploadQueue.length + 1,
+        activeUploads,
+        capacity: getAdaptiveUploadLimit(),
+        updatedAt: Date.now()
+    });
+    req.once("aborted", () => {
+        item.cancelled = true;
+        const index = uploadQueue.indexOf(item);
+        if (index >= 0) uploadQueue.splice(index, 1);
+        uploadQueueStates.delete(id);
+        refreshUploadQueuePositions();
+    });
+    uploadQueue.push(item);
+    pumpUploadQueue();
 }
 
 async function getAuth() {
@@ -758,6 +814,19 @@ app.get("/upload/status/:uploadId", async (req, res) => {
             error: "Upload status is temporarily unavailable."
         });
     }
+});
+
+app.get("/upload/queue-status/:uploadId", (req, res) => {
+    const id = String(req.params.uploadId || "").slice(0, 120);
+    const state = uploadQueueStates.get(id);
+    res.set("Cache-Control", "no-store");
+    if (!state) return res.json({
+        success: true,
+        status: "not-found",
+        activeUploads,
+        capacity: getAdaptiveUploadLimit()
+    });
+    res.json({ success: true, ...state, activeUploads, capacity: getAdaptiveUploadLimit() });
 });
 
 app.get("/auth/status", async (req, res) => {
