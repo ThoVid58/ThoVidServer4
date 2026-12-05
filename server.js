@@ -87,7 +87,7 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
     res.setHeader(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, Range, Accept, X-Requested-With"
+        "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id"
     );
     res.setHeader(
         "Access-Control-Expose-Headers",
