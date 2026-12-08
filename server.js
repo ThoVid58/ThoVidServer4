@@ -1954,27 +1954,135 @@ async function getBearerUser(req) {
     return firebaseAdmin.auth().verifyIdToken(match[1]);
 }
 
-// Profile picture changes are checked on the server so the Premium GIF rule
-// cannot be bypassed by editing the browser UI.
-app.post("/profile/update-picture", async (req,res) => {
+// Channel artwork is stored in a dedicated Google Drive folder per username.
+// Only this server can write/delete these files; the browser never receives Drive credentials.
+const channelArtworkUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 10 * 1024 * 1024, files: 1 }
+});
+const CHANNEL_ARTWORK_FOLDER_MIME = "application/vnd.google-apps.folder";
+function safeChannelUsername(value) {
+    const clean = String(value || "channel").trim().replace(/^@+/, "")
+        .replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+    return clean || "channel";
+}
+function artworkExtension(mime) {
+    return ({ "image/jpeg":".jpg", "image/png":".png", "image/gif":".gif",
+        "image/webp":".webp", "image/avif":".avif" })[mime] || null;
+}
+async function getChannelArtworkFolder(channelId, username) {
+    const d = await getDrive();
+    const existing = await d.files.list({
+        q: `appProperties has { key='thovidChannelId' and value='${channelId}' } and mimeType='${CHANNEL_ARTWORK_FOLDER_MIME}' and trashed=false`,
+        spaces:"drive", fields:"files(id,name)", pageSize:10
+    });
+    if (existing.data.files?.length) {
+        const folder = existing.data.files[0];
+        if (folder.name !== username) await d.files.update({fileId:folder.id, requestBody:{name:username}});
+        return folder.id;
+    }
+    const parentId = await getUploadFolder();
+    const created = await d.files.create({
+        requestBody:{name:username,mimeType:CHANNEL_ARTWORK_FOLDER_MIME,parents:[parentId],
+            appProperties:{thovidChannelId:channelId,thovidChannelArtworkFolder:"1"}},
+        fields:"id,name"
+    });
+    return created.data.id;
+}
+async function deleteChannelArtwork(channelId, channel = {}) {
+    const d = await getDrive();
+    const ids = new Set([channel.profilePicDriveFileId,channel.bannerDriveFileId].filter(validFileId));
+    const folders = await d.files.list({
+        q:`appProperties has { key='thovidChannelId' and value='${channelId}' } and mimeType='${CHANNEL_ARTWORK_FOLDER_MIME}' and trashed=false`,
+        spaces:"drive",fields:"files(id)",pageSize:20
+    });
+    for (const folder of folders.data.files || []) {
+        const children = await d.files.list({q:`'${folder.id}' in parents and trashed=false`,
+            spaces:"drive",fields:"files(id)",pageSize:100});
+        for (const child of children.data.files || []) ids.add(child.id);
+        ids.add(folder.id);
+    }
+    for (const id of ids) {
+        try { await d.files.delete({fileId:id}); }
+        catch (error) { if (statusOf(error) !== 404) throw error; }
+    }
+}
+app.post("/profile/upload-artwork", channelArtworkUpload.single("image"), async (req,res) => {
+    let newFileId = null;
     try {
-        const user=await getBearerUser(req);
-        const channelId=String(req.body?.channelId||"").trim();
-        const profilePic=String(req.body?.profilePic||"").trim();
-        if(!/^[A-Za-z0-9_-]{1,128}$/.test(channelId))return res.status(400).json({success:false,error:"A valid channel is required."});
-        if(!profilePic||profilePic.length>2048)return res.status(400).json({success:false,error:"Enter a valid profile picture URL."});
-        let parsed;
-        try{parsed=new URL(profilePic);}catch(_){return res.status(400).json({success:false,error:"Enter a valid profile picture URL."});}
-        if(!["http:","https:"].includes(parsed.protocol))return res.status(400).json({success:false,error:"Profile pictures must use HTTP or HTTPS."});
-        const channelRef=firebaseAdmin.database().ref("channels/"+channelId);
-        const channel=(await channelRef.get()).val();
-        if(!channel||String(channel.ownerId||"")!==String(user.uid))return res.status(403).json({success:false,error:"Only the channel owner can change this profile picture."});
-        if(/\.gif$/i.test(parsed.pathname)&&!(await requireActivePremium(user.uid)))return res.status(403).json({success:false,error:"Animated GIF profile pictures require active ThoVid Premium."});
-        await channelRef.update({profilePic});
-        return res.json({success:true,message:"Profile picture updated."});
-    }catch(error){
-        console.error("PROFILE PICTURE UPDATE ERROR:",error.message);
-        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not update profile picture."});
+        const user = await getBearerUser(req);
+        const channelId = String(req.body?.channelId || "").trim();
+        const kind = String(req.body?.kind || "").trim();
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(channelId) || !["profile","banner"].includes(kind))
+            return res.status(400).json({success:false,error:"Choose a valid channel and artwork type."});
+        if (!req.file) return res.status(400).json({success:false,error:"Choose an image file to upload."});
+        const mime = String(req.file.mimetype || "").toLowerCase();
+        const ext = artworkExtension(mime);
+        if (!ext) return res.status(415).json({success:false,error:"Use a JPG, PNG, GIF, WebP, or AVIF image."});
+        if (kind === "profile" && mime === "image/gif" && !(await requireActivePremium(user.uid)))
+            return res.status(403).json({success:false,error:"Animated GIF profile pictures require active ThoVid Premium."});
+        const db = firebaseAdmin.database();
+        const channelRef = db.ref("channels").child(channelId);
+        const channel = (await channelRef.get()).val();
+        if (!channel || String(channel.ownerId || "") !== String(user.uid))
+            return res.status(403).json({success:false,error:"Only the channel owner can change this artwork."});
+        const username = safeChannelUsername(channel.username || channel.name || user.uid);
+        const folderId = await getChannelArtworkFolder(channelId, username);
+        const d = await getDrive();
+        const fileName = username + (kind === "profile" ? "Profile" : "Banner") + ext;
+        const created = await d.files.create({
+            requestBody:{name:fileName,parents:[folderId],
+                appProperties:{thovidChannelId:channelId,thovidArtworkType:kind}},
+            media:{mimeType:mime,body:require("stream").Readable.from(req.file.buffer)},
+            fields:"id,name,mimeType,webViewLink,webContentLink"
+        });
+        newFileId = created.data.id;
+        try {
+            await d.permissions.create({fileId:newFileId,requestBody:{type:"anyone",role:"reader"},fields:"id"});
+        } catch (permissionError) {
+            if (statusOf(permissionError) !== 409) throw permissionError;
+        }
+        const imageUrl = "https://drive.google.com/uc?export=view&id=" + encodeURIComponent(newFileId);
+        const fileField = kind === "profile" ? "profilePicDriveFileId" : "bannerDriveFileId";
+        const urlField = kind === "profile" ? "profilePic" : "banner";
+        const previousFileId = channel[fileField];
+        await channelRef.update({[urlField]:imageUrl,[fileField]:newFileId,
+            [kind === "profile" ? "profilePicDriveFolderId" : "bannerDriveFolderId"]:folderId});
+        if (previousFileId && previousFileId !== newFileId) {
+            try { await d.files.delete({fileId:previousFileId}); }
+            catch (deleteError) { if (statusOf(deleteError) !== 404) console.warn("Previous channel artwork cleanup pending:",deleteError.message); }
+        }
+        return res.json({success:true,kind,url:imageUrl,fileName,folderName:username,message:kind==="profile"?"Profile picture updated.":"Channel banner updated."});
+    } catch(error) {
+        if (newFileId) try { await (await getDrive()).files.delete({fileId:newFileId}); } catch {}
+        console.error("CHANNEL ARTWORK UPLOAD ERROR:",error.message);
+        const status = error.code === "LIMIT_FILE_SIZE" ? 413 :
+            (error.message === "Sign in is required." ? 401 : (error.httpStatus || 500));
+        return res.status(status).json({success:false,error:error.code === "LIMIT_FILE_SIZE" ? "Image must be 10 MB or smaller." : (error.message || "Could not upload channel artwork.")});
+    }
+});
+// Moderator-only cleanup used immediately after a channel is terminated. It
+// removes the channel's profile/banner folder but deliberately leaves video media intact.
+app.post("/moderation/cleanup-terminated-channel-artwork", async (req,res) => {
+    try {
+        const moderator = await getBearerUser(req);
+        if (!(await isAuthorizedMediaDeleter(moderator)))
+            return res.status(403).json({success:false,error:"Moderator access required."});
+        const channelId = String(req.body?.channelId || "").trim();
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(channelId))
+            return res.status(400).json({success:false,error:"Invalid channel ID."});
+        const channelRef = firebaseAdmin.database().ref("channels").child(channelId);
+        const channel = (await channelRef.get()).val();
+        if (!channel || channel.terminated !== true)
+            return res.status(409).json({success:false,error:"The channel must be terminated before artwork cleanup."});
+        await deleteChannelArtwork(channelId,channel);
+        await channelRef.update({profilePic:null,profilePicDriveFileId:null,profilePicDriveFolderId:null,
+            banner:null,bannerDriveFileId:null,bannerDriveFolderId:null});
+        return res.json({success:true,deleted:true,message:"Channel profile, banner, and artwork folder deleted."});
+    } catch(error) {
+        console.error("TERMINATED CHANNEL ARTWORK CLEANUP ERROR:",error.message);
+        return res.status(error.httpStatus || (error.message==="Sign in is required."?401:500))
+            .json({success:false,error:error.message || "Could not delete channel artwork."});
     }
 });
 
