@@ -2663,7 +2663,7 @@ app.post("/live/end/:streamId", async (req, res) => {
 // CORS headers are repeated here so application-level 404/413/500 responses
 // remain readable by the GitHub Pages frontend.
 app.use((req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    // Keep the exact origin set by the CORS middleware above.
     res.setHeader("Cache-Control", "no-store");
     res.status(404).json({
         success: false,
@@ -2673,15 +2673,29 @@ app.use((req, res) => {
 
 app.use((error, req, res, next) => {
     console.error("HTTP REQUEST ERROR:", error?.stack || error);
-    if (res.headersSent) return next(error);
-    res.setHeader("Access-Control-Allow-Origin", "*");
+
+    // Always release the FIFO upload slot if multipart parsing fails.
+    // Otherwise one malformed/oversized Chromebook upload can occupy a slot
+    // indefinitely and make later uploads appear stuck.
+    req.releaseUploadGate?.();
+
+    if (res.headersSent || res.destroyed) return next(error);
+    // Preserve Access-Control-Allow-Origin from the CORS middleware. Replacing
+    // it with "*" here can cause browser CORS failures on error responses.
     res.setHeader("Cache-Control", "no-store");
-    const status = Number(error?.status || error?.statusCode) || 500;
+
+    const isMulterError = error instanceof multer.MulterError;
+    const status = Number(error?.status || error?.statusCode) ||
+        (isMulterError ? (error.code === "LIMIT_FILE_SIZE" ? 413 : 400) : 500);
+    const message = status === 413
+        ? "Upload is too large. The maximum video size is 1 GB per file."
+        : (isMulterError
+            ? (error.message || "The uploaded file could not be read.")
+            : (error?.message || "The server could not complete this request."));
+
     res.status(status >= 400 && status < 600 ? status : 500).json({
         success: false,
-        error: status === 413
-            ? "Upload is too large. The maximum video size is 1 GB."
-            : (error?.message || "The server could not complete this request.")
+        error: message
     });
 });
 
@@ -2812,32 +2826,7 @@ wss.on("connection", ws => {
 });
 
 
-app.use((err, req, res, next) => {
-    console.error("SERVER ERROR:", err.message);
 
-    req.releaseUploadGate?.();
-
-    if (err instanceof multer.MulterError) {
-        if (err.code === "LIMIT_FILE_SIZE") {
-            return res.status(413).json({
-                success: false,
-                error: "The video or thumbnail is too large. Maximum size is 1 GB per file."
-            });
-        }
-
-        return res.status(400).json({
-            success: false,
-            error: err.message
-        });
-    }
-
-    if (!res.headersSent && !res.destroyed) {
-        res.status(500).json({
-            success: false,
-            error: "Server error."
-        });
-    }
-});
 
 server.on("error", (error) => {
     console.error("HTTP SERVER LISTEN ERROR:", error);
