@@ -2434,10 +2434,14 @@ app.post("/moderation/delete-terminated-account", async (req,res) => {
             }
         }
 
-        // Delete all media first. If Drive access or deletion fails, keep the
-        // Firebase records and Authentication account so the operation can be retried.
+        // Delete all owned video media and the dedicated channel artwork folders
+        // before removing Firebase records. If Drive cleanup fails, preserve the
+        // account records so a moderator can retry the permanent deletion.
         for (const [videoId,video] of ownedVideos) {
             if (video.driveFileId) await deleteDriveAssetsForVideo(video);
+        }
+        for (const ownedChannelId of ownedChannelIds) {
+            await deleteChannelArtwork(ownedChannelId,channels[ownedChannelId] || {});
         }
 
         const ownedLiveIds = new Set();
