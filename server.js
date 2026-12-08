@@ -2026,6 +2026,8 @@ app.post("/profile/upload-artwork", channelArtworkUpload.single("image"), async 
         const channel = (await channelRef.get()).val();
         if (!channel || String(channel.ownerId || "") !== String(user.uid))
             return res.status(403).json({success:false,error:"Only the channel owner can change this artwork."});
+        if (channel.terminated === true || (channel.banned === true && Number(channel.ban?.expiresAt || 0) > Date.now()))
+            return res.status(403).json({success:false,error:"This channel cannot change its artwork while it is unavailable."});
         const username = safeChannelUsername(channel.username || channel.name || user.uid);
         const folderId = await getChannelArtworkFolder(channelId, username);
         const d = await getDrive();
