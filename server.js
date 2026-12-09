@@ -2044,7 +2044,7 @@ app.post("/profile/upload-artwork", channelArtworkUpload.single("image"), async 
         } catch (permissionError) {
             if (statusOf(permissionError) !== 409) throw permissionError;
         }
-        const imageUrl = "https://drive.google.com/uc?export=view&id=" + encodeURIComponent(newFileId);
+        const imageUrl = "https://drive.google.com/thumbnail?id=" + encodeURIComponent(newFileId) + "&sz=" + (kind === "profile" ? "w512-h512" : "w1600-h600");
         const fileField = kind === "profile" ? "profilePicDriveFileId" : "bannerDriveFileId";
         const urlField = kind === "profile" ? "profilePic" : "banner";
         const previousFileId = channel[fileField];
