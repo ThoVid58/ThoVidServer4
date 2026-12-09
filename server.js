@@ -2136,6 +2136,30 @@ app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
         return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not upload game."});
     }
 });
+// Lightweight playback probe used by the website to select a working
+// server before loading a game in the iframe. This prevents a suspended or
+// sleeping first-choice host from breaking game playback.
+app.head("/games/:gameId/play", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).end();
+        const id=String(req.params.gameId||"");
+        if (!validThoVidGameId(id)) return res.status(400).end();
+        const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
+        if (!game || game.status!=="published" || !game.driveFileId) return res.status(404).end();
+        const meta=await (await getDrive()).files.get({fileId:game.driveFileId,fields:"id,trashed"});
+        if (meta.data?.trashed) return res.status(404).end();
+        res.set({
+            "Content-Type":"text/html; charset=utf-8",
+            "Cache-Control":"no-store",
+            "X-Content-Type-Options":"nosniff"
+        });
+        return res.status(200).end();
+    } catch(error) {
+        console.error("THOVID GAME PLAY PROBE ERROR:",error.message);
+        return res.status(error.httpStatus||502).end();
+    }
+});
+
 app.get("/games/:gameId/play", async (req,res) => {
     try {
         const id=String(req.params.gameId||"");
