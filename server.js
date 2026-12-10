@@ -264,100 +264,73 @@ function runFfmpeg(args, outputPath, mode) {
 
 async function convertVideoToMp4(inputPath) {
     const processingStartedAt = Date.now();
-    console.log("VIDEO PROCESSING START:", {
-        file: path.basename(inputPath),
-        bytes: fs.existsSync(inputPath) ? fs.statSync(inputPath).size : 0
-    });
-    if (!ffmpegPath) {
-        throw new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy.");
-    }
+    const inputBytes = fs.existsSync(inputPath) ? fs.statSync(inputPath).size : 0;
+    console.log("VIDEO PROCESSING START:", { file:path.basename(inputPath), bytes:inputBytes });
+    if (!ffmpegPath) throw new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy.");
 
     const outputPath = `${inputPath}.converted.mp4`;
-    let streams = { videoCodec: null, audioCodec: null };
+    let streams = { videoCodec:null, audioCodec:null, pixelFormat:null, width:null, height:null, profile:null };
+    try { streams = await probeVideoStreams(inputPath); }
+    catch (error) { console.warn("Video probe failed; using safe conversion:", error.message); }
 
-    try {
-        streams = await probeVideoStreams(inputPath);
-    } catch (error) {
-        console.warn("Video probe failed; using memory-limited conversion:", error.message);
-    }
-
-    // For broad Chromebook, iPad, Linux and desktop browser support, only
-    // accept 8-bit 4:2:0 H.264 + AAC sources at up to 1080p as safe passthrough.
-    // H.264 10-bit/4:2:2/4:4:4 and oversized sources can otherwise produce
-    // audio-only playback on devices whose hardware decoder rejects the stream.
-    const browserCompatible =
-        streams.videoCodec === "h264" &&
-        (!streams.audioCodec || streams.audioCodec === "aac") &&
+    // H.264 8-bit 4:2:0 is already browser-compatible. Do not cap it at 1080p:
+    // a forced 1280px transcode was needlessly making large uploads take ages
+    // and reducing their resolution/quality.
+    const h264Video = streams.videoCodec === "h264" &&
         streams.pixelFormat === "yuv420p" &&
-        Number(streams.width) > 0 &&
-        Number(streams.height) > 0 &&
-        Math.max(streams.width, streams.height) <= 1920 &&
         !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
+    const aacAudio = !streams.audioCodec || streams.audioCodec === "aac";
 
-    // A fast-start MP4 already has its playback metadata at the front.
-    // Keep it as-is: skipping FFmpeg avoids a full extra read/write pass.
-    if (
-        browserCompatible &&
+    if (h264Video && aacAudio &&
         path.extname(inputPath).toLowerCase() === ".mp4" &&
-        hasFastStartMp4(inputPath)
-    ) {
+        hasFastStartMp4(inputPath)) {
         console.log("VIDEO PROCESSING COMPLETE:", {
-            mode: "compatible-mp4-passthrough",
-            seconds: Math.round((Date.now() - processingStartedAt) / 1000)
+            mode:"original-file-passthrough",
+            seconds:Math.round((Date.now()-processingStartedAt)/1000),
+            bytes:inputBytes
         });
         return inputPath;
     }
 
-    // Other compatible sources are remuxed (without re-encoding) to put MP4
-    // metadata at the front for reliable playback and byte-range seeking.
-    if (browserCompatible) {
-        try {
-            await runFfmpeg([
-                "-y",
-                "-i", inputPath,
-                "-map", "0:v:0",
-                "-map", "0:a:0?",
-                "-c", "copy",
-                "-movflags", "+faststart",
-                "-f", "mp4",
-                outputPath
-            ], outputPath, "MP4 remux");
-            console.log("VIDEO PROCESSING COMPLETE:", { mode: "remux", seconds: Math.round((Date.now() - processingStartedAt) / 1000) });
-            return outputPath;
-        } catch (error) {
-            console.warn("MP4 remux failed; falling back to safe transcode:", error.message);
-        }
+    // Preserve the original H.264 video bit-for-bit. If only the container or
+    // audio codec is incompatible, remux/copy the video and convert audio only.
+    if (h264Video) {
+        await runFfmpeg([
+            "-y", "-i", inputPath,
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            "-f", "mp4", outputPath
+        ], outputPath, "quality-preserving H.264 remux");
+        console.log("VIDEO PROCESSING COMPLETE:", {
+            mode:"h264-video-copy",
+            seconds:Math.round((Date.now()-processingStartedAt)/1000),
+            outputBytes:fs.statSync(outputPath).size
+        });
+        return outputPath;
     }
 
-    // Limit decoded frame size and all FFmpeg thread pools. A 1280px maximum
-    // dimension keeps 4K/8K uploads from exhausting a 512 MB Render instance.
+    // Only genuinely incompatible video codecs need video encoding. Keep the
+    // source dimensions (no 1280px downscale) and use a fast, high-quality
+    // encode instead of the previous CRF 25 low-resolution conversion.
     const args = [
-        "-y",
-        "-hide_banner",
-        "-loglevel", "warning",
-        "-filter_threads", "1",
-        "-threads", "1",
+        "-y", "-hide_banner", "-loglevel", "warning",
+        "-filter_threads", "1", "-threads", "1",
         "-i", inputPath,
-        "-map", "0:v:0",
-        "-map", "0:a:0?",
-        "-sn",
-        "-dn",
-        "-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-threads", "1",
-        "-crf", "25",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "96k",
-        "-ac", "2",
-        "-movflags", "+faststart",
-        "-f", "mp4",
-        outputPath
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-sn", "-dn",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        "-threads", "1", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
-
-    await runFfmpeg(args, outputPath, "Memory-limited MP4 transcode");
-    console.log("VIDEO PROCESSING COMPLETE:", { mode: "transcode", seconds: Math.round((Date.now() - processingStartedAt) / 1000), outputBytes: fs.statSync(outputPath).size });
+    await runFfmpeg(args, outputPath, "high-quality compatibility transcode");
+    console.log("VIDEO PROCESSING COMPLETE:", {
+        mode:"compatibility-transcode",
+        seconds:Math.round((Date.now()-processingStartedAt)/1000),
+        outputBytes:fs.statSync(outputPath).size
+    });
     return outputPath;
 }
 
