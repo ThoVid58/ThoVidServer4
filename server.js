@@ -299,7 +299,7 @@ async function convertVideoToMp4(inputPath) {
             "-y", "-i", inputPath,
             "-map", "0:v:0", "-map", "0:a:0?",
             "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k",
+            ...(aacAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "160k"]),
             "-movflags", "+faststart",
             "-f", "mp4", outputPath
         ], outputPath, "quality-preserving H.264 remux");
@@ -316,13 +316,14 @@ async function convertVideoToMp4(inputPath) {
     // encode instead of the previous CRF 25 low-resolution conversion.
     const args = [
         "-y", "-hide_banner", "-loglevel", "warning",
-        "-filter_threads", "1", "-threads", "1",
+        // Let FFmpeg use the CPU quota Render actually grants this instance.
+        // Forcing one encoder/filter thread made long videos needlessly slow.
         "-i", inputPath,
         "-map", "0:v:0", "-map", "0:a:0?",
         "-sn", "-dn",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-        "-threads", "1", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k",
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
     await runFfmpeg(args, outputPath, "high-quality compatibility transcode");
