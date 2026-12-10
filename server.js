@@ -1264,7 +1264,7 @@ app.get(
                 upstream.destroy();
                 return;
             }
-            res.set("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400");
+            res.set("Cache-Control", "public, max-age=2592000, stale-while-revalidate=604800, immutable");
             res.type(mimeType);
             return await pipelineAsync(upstream, res);
         } catch (error) {
@@ -1497,7 +1497,7 @@ async function handleDriveStream(req, res, headOnly = false) {
             "Content-Length": String(end - start + 1),
             "Accept-Ranges": "bytes",
             // Browser-side caching avoids repeating requests when users replay.
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": videoRecord?.premiumOnly === true ? "private, no-store" : "public, max-age=604800, immutable",
             "X-Content-Type-Options": "nosniff"
         };
         if (partial) headers["Content-Range"] = `bytes ${start}-${end}/${meta.size}`;
