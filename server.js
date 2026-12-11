@@ -774,6 +774,9 @@ app.get("/upload/status/:uploadId", async (req, res) => {
             fileId,
             name: videoMeta.name || "video.mp4",
             mimeType: "video/mp4",
+            format: "mp4",
+            videoWidth: 0,
+            videoHeight: 0,
             size: videoMeta.size || null,
             driveUrl: `https://drive.google.com/file/d/${fileId}/view`,
             previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
@@ -880,12 +883,18 @@ app.post(
             let fileId;
             let folderId;
             let storedVideoSize = Number(videoMeta?.size) || 0;
+            let streamsForResponse = { width: 0, height: 0 };
 
             if (videoMeta) {
                 fileId = videoMeta.id;
                 folderId = videoMeta.parents?.[0] || null;
             } else {
+                try { streamsForResponse = await probeVideoStreams(localVideo); }
+                catch (probeError) { console.warn("Could not read source video dimensions:", probeError.message); }
                 localConvertedVideo = await convertVideoToMp4(localVideo);
+                if (path.extname(localConvertedVideo).toLowerCase() !== ".mp4") {
+                    throw new Error("Video conversion did not produce an MP4 file.");
+                }
                 storedVideoSize = fs.statSync(localConvertedVideo).size;
 
                 folderId = await createOrFindVideoFolder(
@@ -1000,6 +1009,9 @@ app.post(
                 fileId,
                 name: videoMeta.name || videoName,
                 mimeType: "video/mp4",
+                format: "mp4",
+                videoWidth: Number(streamsForResponse?.width) || 0,
+                videoHeight: Number(streamsForResponse?.height) || 0,
                 size: videoMeta.size || storedVideoSize,
                 driveUrl:
                     `https://drive.google.com/file/d/${fileId}/view`,
@@ -2082,6 +2094,7 @@ async function requireActivePremium(uid) {
 app.post("/games/upload", gameUpload.single("gameFile"), async (req,res) => {
     let driveFileId=null;
     try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured on this server."});
         const user=await getBearerUser(req);
         if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Game publishing is temporarily unavailable."});
         if (!(await requireActivePremium(user.uid))) return res.status(403).json({success:false,error:"An active ThoVid Premium membership is required to upload games."});
@@ -2136,6 +2149,7 @@ app.head("/games/:gameId/play", async (req,res) => {
 
 app.get("/games/:gameId/play", async (req,res) => {
     try {
+        if (!firebaseAdminReady) return res.status(503).type("text/plain").send("Game service is temporarily unavailable.");
         const id=String(req.params.gameId||"");
         if(!validThoVidGameId(id)) return res.status(400).send("Invalid game ID.");
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
