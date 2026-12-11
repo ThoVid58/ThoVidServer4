@@ -379,8 +379,7 @@ function getUploadMemoryRatio() {
 function getAdaptiveUploadLimit() {
     const memoryRatio = getUploadMemoryRatio();
     // Never start another expensive upload while the container is under pressure.
-    if (memoryRatio >= 0.78) return 1;
-    if (memoryRatio >= 0.62) return 2;
+    if (memoryRatio >= 0.62) return 1;
     return MAX_CONCURRENT_UPLOADS;
 }
 
