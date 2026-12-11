@@ -46,7 +46,9 @@ const SCOPES = [
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
 // Requests are queued FIFO; active concurrency adapts to available container memory.
-const MAX_CONCURRENT_UPLOADS = 2;
+// This Render instance has a 512 MiB memory limit. One conversion at a time
+// prevents concurrent FFmpeg jobs from exhausting memory and restarting the service.
+const MAX_CONCURRENT_UPLOADS = 1;
 const uploadQueue = [];
 const uploadQueueStates = new Map();
 
@@ -276,10 +278,14 @@ async function convertVideoToMp4(inputPath) {
     // H.264 8-bit 4:2:0 is already browser-compatible. Do not cap it at 1080p:
     // a forced 1280px transcode was needlessly making large uploads take ages
     // and reducing their resolution/quality.
+    if (!streams.videoCodec) {
+        throw new Error("The uploaded file does not contain a readable video stream. Please choose a video file.");
+    }
     const h264Video = streams.videoCodec === "h264" &&
         streams.pixelFormat === "yuv420p" &&
         !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
-    const aacAudio = !streams.audioCodec || streams.audioCodec === "aac";
+    const hasAudio = !!streams.audioCodec;
+    const aacAudio = !hasAudio || streams.audioCodec === "aac";
 
     if (h264Video && aacAudio &&
         path.extname(inputPath).toLowerCase() === ".mp4" &&
@@ -321,9 +327,12 @@ async function convertVideoToMp4(inputPath) {
         "-i", inputPath,
         "-map", "0:v:0", "-map", "0:a:0?",
         "-sn", "-dn",
+        // H.264/yuv420p requires even dimensions. Some Chromebook/phone
+        // recordings have odd dimensions (e.g. 1365x767), which FFmpeg rejects.
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k",
+        ...(hasAudio ? ["-c:a", "aac", "-b:a", "160k"] : ["-an"]),
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
     await runFfmpeg(args, outputPath, "high-quality compatibility transcode");
