@@ -2843,6 +2843,151 @@ app.post("/live/end/:streamId", async (req, res) => {
         res.status(401).json({success:false,error:error.message || "Could not end stream."});
     }
 });
+
+// ---------------- ThoVid Party Watch API ----------------
+// Party Watch rooms live in the shared Firebase Realtime Database so any
+// correctly configured server can serve the same room after failover.
+function validPartyWatchId(id) {
+    return /^[a-f0-9]{32}$/.test(String(id || ""));
+}
+async function requirePartyWatchPremium(user) {
+    const snap = await firebaseAdmin.database().ref("premiumEntitlements").child(user.uid).get();
+    const entitlement = snap.val() || {};
+    if (entitlement.active !== true || Number(entitlement.expiresAt || 0) <= Date.now()) {
+        const error = new Error("An active ThoVid Premium membership is required for Party Watch.");
+        error.httpStatus = 403;
+        throw error;
+    }
+}
+async function getPartyWatchRoom(roomId) {
+    if (!validPartyWatchId(roomId)) {
+        const error = new Error("Invalid Party Watch room ID.");
+        error.httpStatus = 400;
+        throw error;
+    }
+    const ref = firebaseAdmin.database().ref("partyWatchRooms").child(roomId);
+    const snap = await ref.get();
+    if (!snap.exists() || snap.val()?.status !== "active") {
+        const error = new Error("This Party Watch room has ended or does not exist.");
+        error.httpStatus = 404;
+        throw error;
+    }
+    return { ref, room: snap.val() };
+}
+function partyWatchError(res, error) {
+    const status = Number(error.httpStatus) || (error.message === "Sign in is required." ? 401 : 500);
+    return res.status(status).set("Cache-Control", "no-store").json({ success:false, error:error.message || "Party Watch request failed." });
+}
+app.post("/party-watch/create", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        await requirePartyWatchPremium(user);
+        const roomId = crypto.randomBytes(16).toString("hex");
+        const room = {
+            roomId, hostUid:user.uid, hostName:String(user.name || user.email || "Host").slice(0,80),
+            status:"active", createdAt:Date.now(),
+            participants:{ [user.uid]:{ uid:user.uid, name:String(user.name || user.email || "Host").slice(0,80), joinedAt:Date.now(), role:"host" } },
+            messages:{}, selectedVideo:null, playback:{ paused:true, currentTime:0, updatedAt:Date.now(), updatedBy:user.uid }
+        };
+        await firebaseAdmin.database().ref("partyWatchRooms").child(roomId).set(room);
+        res.set("Cache-Control","no-store").json({success:true,roomId,room});
+    } catch (error) { partyWatchError(res,error); }
+});
+app.post("/party-watch/:roomId/join", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        await requirePartyWatchPremium(user);
+        const {ref,room} = await getPartyWatchRoom(req.params.roomId);
+        const participants = room.participants || {};
+        if (!participants[user.uid] && Object.keys(participants).length >= 12) {
+            const error = new Error("This Party Watch room is full (12 people maximum)."); error.httpStatus=409; throw error;
+        }
+        await ref.child("participants").child(user.uid).set({
+            uid:user.uid, name:String(user.name || user.email || "ThoVid user").slice(0,80),
+            joinedAt:participants[user.uid]?.joinedAt || Date.now(),
+            role:room.hostUid===user.uid ? "host" : "member"
+        });
+        res.set("Cache-Control","no-store").json({success:true,roomId:req.params.roomId});
+    } catch (error) { partyWatchError(res,error); }
+});
+app.post("/party-watch/:roomId/invite", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        await requirePartyWatchPremium(user);
+        const {ref,room} = await getPartyWatchRoom(req.params.roomId);
+        if (room.hostUid !== user.uid) { const e=new Error("Only the host can invite people.");e.httpStatus=403;throw e; }
+        const recipientUid=String(req.body?.recipientUid || "").trim();
+        if (!/^[A-Za-z0-9_-]{10,150}$/.test(recipientUid)) { const e=new Error("Enter a valid ThoVid user ID.");e.httpStatus=400;throw e; }
+        if (recipientUid===user.uid) { const e=new Error("You are already the host.");e.httpStatus=400;throw e; }
+        const senderName=String(user.name || user.email || "A ThoVid Premium member").slice(0,80);
+        const notificationRef=firebaseAdmin.database().ref("users").child(recipientUid).child("notifications").push();
+        await notificationRef.set({
+            title:"Party Watch invitation",
+            message:senderName+" invited you to watch videos together. Room code: "+req.params.roomId,
+            type:"party_watch_invite", partyWatchId:req.params.roomId,
+            senderUid:user.uid, senderName, createdAt:Date.now(), read:false
+        });
+        res.set("Cache-Control","no-store").json({success:true});
+    } catch (error) { partyWatchError(res,error); }
+});
+app.post("/party-watch/:roomId/message", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        await requirePartyWatchPremium(user);
+        const {ref,room} = await getPartyWatchRoom(req.params.roomId);
+        if (!room.participants?.[user.uid]) { const e=new Error("Join this room before chatting.");e.httpStatus=403;throw e; }
+        const message=String(req.body?.message || "").trim().slice(0,500);
+        if (!message) { const e=new Error("Message cannot be empty.");e.httpStatus=400;throw e; }
+        const item=ref.child("messages").push();
+        await item.set({uid:user.uid,name:String(user.name || user.email || "ThoVid user").slice(0,80),text:message,createdAt:Date.now()});
+        res.set("Cache-Control","no-store").json({success:true,messageId:item.key});
+    } catch (error) { partyWatchError(res,error); }
+});
+app.post("/party-watch/:roomId/video", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        await requirePartyWatchPremium(user);
+        const {ref,room} = await getPartyWatchRoom(req.params.roomId);
+        if (room.hostUid !== user.uid) { const e=new Error("Only the host can choose the room video.");e.httpStatus=403;throw e; }
+        const videoId=String(req.body?.videoId || "").trim();
+        if (!/^[A-Za-z0-9_-]{1,180}$/.test(videoId)) { const e=new Error("Invalid video ID.");e.httpStatus=400;throw e; }
+        const snap=await firebaseAdmin.database().ref("videos").child(videoId).get();
+        if (!snap.exists()) { const e=new Error("That video could not be found.");e.httpStatus=404;throw e; }
+        const video=snap.val() || {};
+        if (video.terminated || video.banned) { const e=new Error("That video is unavailable.");e.httpStatus=403;throw e; }
+        await ref.child("selectedVideo").set({
+            videoId, title:String(video.title || "Untitled").slice(0,160),
+            thumbnail:String(video.thumbnailUrl || video.thumbnail || video.thumbnailURL || "").slice(0,1500),
+            views:Number(video.views || video.viewCount || 0),
+            likes:Number(video.likes || 0), dislikes:Number(video.dislikes || 0),
+            selectedAt:Date.now(), selectedBy:user.uid
+        });
+        await ref.child("playback").set({paused:true,currentTime:0,updatedAt:Date.now(),updatedBy:user.uid});
+        res.set("Cache-Control","no-store").json({success:true});
+    } catch (error) { partyWatchError(res,error); }
+});
+app.post("/party-watch/:roomId/playback", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        await requirePartyWatchPremium(user);
+        const {ref,room} = await getPartyWatchRoom(req.params.roomId);
+        if (room.hostUid !== user.uid) { const e=new Error("Only the host controls playback.");e.httpStatus=403;throw e; }
+        const currentTime=Math.max(0,Math.min(86400,Number(req.body?.currentTime) || 0));
+        await ref.child("playback").set({paused:req.body?.paused===true,currentTime,updatedAt:Date.now(),updatedBy:user.uid});
+        res.set("Cache-Control","no-store").json({success:true});
+    } catch (error) { partyWatchError(res,error); }
+});
+app.post("/party-watch/:roomId/end", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        const {ref,room} = await getPartyWatchRoom(req.params.roomId);
+        if (room.hostUid !== user.uid) { const e=new Error("Only the host can end this meeting.");e.httpStatus=403;throw e; }
+        // Removing the entire room atomically deletes chat, participants and playback.
+        await ref.remove();
+        res.set("Cache-Control","no-store").json({success:true,ended:true});
+    } catch (error) { partyWatchError(res,error); }
+});
+
 // Consistent JSON errors for unknown routes and upload middleware failures.
 // CORS headers are repeated here so application-level 404/413/500 responses
 // remain readable by the GitHub Pages frontend.
