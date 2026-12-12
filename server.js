@@ -2899,8 +2899,8 @@ app.post("/party-watch/:roomId/join", async (req, res) => {
         await requirePartyWatchPremium(user);
         const {ref,room} = await getPartyWatchRoom(req.params.roomId);
         const participants = room.participants || {};
-        if (!participants[user.uid] && Object.keys(participants).length >= 12) {
-            const error = new Error("This Party Watch room is full (12 people maximum)."); error.httpStatus=409; throw error;
+        if (!participants[user.uid] && Object.keys(participants).length >= 6) {
+            const error = new Error("This Party Watch room is full (6 people maximum, including the host)."); error.httpStatus=409; throw error;
         }
         await ref.child("participants").child(user.uid).set({
             uid:user.uid, name:String(user.name || user.email || "ThoVid user").slice(0,80),
