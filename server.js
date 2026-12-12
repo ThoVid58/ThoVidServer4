@@ -2168,14 +2168,28 @@ app.get("/games/:gameId/play", async (req,res) => {
         upstream.data.pipe(res);
     } catch(error) { console.error("THOVID GAME PLAY ERROR:",error.message);if(!res.headersSent)res.status(500).send("Could not load this game."); }
 });
+app.get("/games/:gameId/stats", async (req,res) => {
+    try {
+        const user=await getBearerUser(req), id=String(req.params.gameId||"");
+        const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
+        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        const vote=(await firebaseAdmin.database().ref("gameVotes/"+id+"/"+user.uid).get()).val()||null;
+        return res.set("Cache-Control","no-store").json({success:true,stats:{views:Number(game.views)||0,likes:Number(game.likes)||0,dislikes:Number(game.dislikes)||0},vote});
+    } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not load game stats."}); }
+});
 app.post("/games/:gameId/view", async (req,res) => {
     try {
         const user=await getBearerUser(req), id=String(req.params.gameId||""), gameRef=firebaseAdmin.database().ref("games/"+id);
         const game=(await gameRef.get()).val();
         if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
-        const viewRef=firebaseAdmin.database().ref("gameViews/"+id+"/"+user.uid), existing=await viewRef.get();
-        if(!existing.exists()){await viewRef.set(Date.now());await gameRef.child("views").transaction(v=>(Number(v)||0)+1);}
-        return res.json({success:true});
+        // Each actual open gets a unique visit ID. Retries across backup servers
+        // reuse that ID, so one visit cannot be counted more than once.
+        const visitId=String(req.body?.visitId||crypto.randomUUID()).slice(0,80);
+        if(!/^[A-Za-z0-9_-]{8,80}$/.test(visitId)) return res.status(400).json({success:false,error:"Invalid game visit ID."});
+        const visitRef=firebaseAdmin.database().ref("gameViewVisits/"+id+"/"+user.uid+"/"+visitId);
+        const result=await visitRef.transaction(value=>value===null?Date.now():undefined);
+        if(result.committed) await gameRef.child("views").transaction(v=>(Number(v)||0)+1);
+        return res.set("Cache-Control","no-store").json({success:true,counted:result.committed});
     } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not record view."}); }
 });
 app.post("/games/:gameId/vote", async (req,res) => {
@@ -2210,7 +2224,18 @@ app.post("/games/:gameId/comments", async (req,res) => {
         if(!text||text.length>1000) return res.status(400).json({success:false,error:"Comment must be 1–1,000 characters."});
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
         if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
-        const comment={uid:user.uid,author:String(user.name||user.email||"ThoVid user").slice(0,80),text,createdAt:Date.now()};
+        const channels=(await firebaseAdmin.database().ref("channels").get()).val()||{};
+        const channelEntry=Object.entries(channels).find(([,channel])=>channel&&String(channel.ownerId||"")===String(user.uid)&&channel.terminated!==true);
+        const channel=channelEntry?channelEntry[1]:null;
+        const comment={
+            uid:user.uid,
+            author:String(channel?.name||channel?.username||user.name||"ThoVid user").slice(0,80),
+            channelId:channelEntry?String(channelEntry[0]):"",
+            channelName:String(channel?.name||channel?.username||user.name||"ThoVid user").slice(0,80),
+            profilePic:String(channel?.profilePic||channel?.profilePicture||channel?.avatar||"").slice(0,2048),
+            profilePicDriveFileId:String(channel?.profilePicDriveFileId||"").slice(0,256),
+            text,createdAt:Date.now()
+        };
         const ref=firebaseAdmin.database().ref("gameComments/"+id).push();await ref.set(comment);
         return res.status(201).json({success:true,id:ref.key,comment});
     } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not post comment."}); }
