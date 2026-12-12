@@ -2295,6 +2295,31 @@ app.delete("/games/:gameId", async (req,res) => {
     }
 });
 
+
+app.post("/forums/groups/:group/posts/:postId/vote", async (req,res) => {
+    try {
+        if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
+        const user=await getBearerUser(req);
+        const group=String(req.params.group||""), postId=String(req.params.postId||"");
+        const allowedGroups=new Set(["bugs-and-glitches","feature-requests","questions-and-help","general-discussion","video-ideas","creator-support","channel-feedback","livestreams","games","premium","site-updates","account-help","safety-moderation","playlists","off-topic"]);
+        const vote=String(req.body?.vote||"");
+        if(!allowedGroups.has(group)||!postId||postId.includes("/")||postId==="."||postId===".."||!["like","dislike"].includes(vote)) {
+            return res.status(400).json({success:false,error:"Invalid forum post vote."});
+        }
+        const postRef=firebaseAdmin.database().ref("forums/groups/"+group+"/posts/"+postId);
+        const postSnap=await postRef.get();
+        if(!postSnap.exists())return res.status(404).json({success:false,error:"Forum post not found."});
+        const voteRef=postRef.child("votes/"+user.uid);
+        const result=await voteRef.transaction(current=>current===vote?null:vote);
+        const votesSnap=await postRef.child("votes").get();
+        const votes=Object.values(votesSnap.val()||{});
+        return res.set("Cache-Control","no-store").json({success:true,vote:result.snapshot.val()||null,likes:votes.filter(value=>value==="like").length,dislikes:votes.filter(value=>value==="dislike").length});
+    } catch(error) {
+        console.error("THOVID FORUM POST VOTE ERROR:",error.message);
+        return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not save forum post vote."});
+    }
+});
+
 app.delete("/forums/groups/:group/posts/:postId", async (req,res) => {
     try {
         if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
