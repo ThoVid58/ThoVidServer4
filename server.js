@@ -2977,6 +2977,15 @@ app.post("/party-watch/:roomId/playback", async (req, res) => {
         res.set("Cache-Control","no-store").json({success:true});
     } catch (error) { partyWatchError(res,error); }
 });
+app.post("/party-watch/:roomId/leave", async (req, res) => {
+    try {
+        const user = await getBearerUser(req);
+        const {ref,room} = await getPartyWatchRoom(req.params.roomId);
+        if (room.hostUid === user.uid) { const e=new Error("The host must end the meeting for everyone.");e.httpStatus=409;throw e; }
+        await ref.child("participants").child(user.uid).remove();
+        res.set("Cache-Control","no-store").json({success:true,left:true});
+    } catch (error) { partyWatchError(res,error); }
+});
 app.post("/party-watch/:roomId/end", async (req, res) => {
     try {
         const user = await getBearerUser(req);
