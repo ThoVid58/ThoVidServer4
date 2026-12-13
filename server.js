@@ -686,23 +686,64 @@ async function findExistingThumbnail(uploadId) {
 }
 
 async function makePublic(fileId) {
+    if (!fileId) throw new Error("Cannot share a Drive file without a file ID.");
     const d = await getDrive();
 
-    try {
-        await d.permissions.create({
-            fileId,
-            requestBody: {
-                type: "anyone",
-                role: "reader"
-            },
-            fields: "id"
-        });
-    } catch (error) {
-        console.error(
-            "Could not make Drive file public:",
-            error.message
-        );
+    // Confirm that the file still exists and is not in Drive trash before
+    // publishing its ID to Firebase/ThoVid.
+    const metadata = await d.files.get({
+        fileId,
+        fields: "id,name,mimeType,trashed"
+    });
+    if (!metadata.data || metadata.data.trashed === true) {
+        throw new Error("Google Drive file is missing or in the trash: " + fileId);
     }
+
+    const existing = await d.permissions.list({
+        fileId,
+        fields: "permissions(id,type,role)",
+        pageSize: 100
+    });
+    const alreadyPublic = (existing.data.permissions || []).some(permission =>
+        permission.type === "anyone" && permission.role === "reader"
+    );
+
+    if (!alreadyPublic) {
+        try {
+            await d.permissions.create({
+                fileId,
+                requestBody: { type: "anyone", role: "reader" },
+                fields: "id"
+            });
+        } catch (error) {
+            // Another retry may have created the permission concurrently.
+            const refreshed = await d.permissions.list({
+                fileId,
+                fields: "permissions(id,type,role)",
+                pageSize: 100
+            });
+            const nowPublic = (refreshed.data.permissions || []).some(permission =>
+                permission.type === "anyone" && permission.role === "reader"
+            );
+            if (!nowPublic) {
+                console.error("Could not make Drive file public:", error.message);
+                throw new Error("Google Drive sharing failed for file " + fileId + ": " + error.message);
+            }
+        }
+    }
+
+    // Do not silently claim success unless Drive confirms the public reader grant.
+    const verified = await d.permissions.list({
+        fileId,
+        fields: "permissions(id,type,role)",
+        pageSize: 100
+    });
+    if (!(verified.data.permissions || []).some(permission =>
+        permission.type === "anyone" && permission.role === "reader"
+    )) {
+        throw new Error("Google Drive did not confirm public read access for file " + fileId);
+    }
+    return metadata.data;
 }
 
 app.get("/", (req, res) => {
@@ -770,6 +811,8 @@ app.get("/upload/status/:uploadId", async (req, res) => {
         }
 
         const thumbnailMeta = await findExistingThumbnail(uploadId);
+        await makePublic(videoMeta.id);
+        if (thumbnailMeta?.id) await makePublic(thumbnailMeta.id);
         const protocol = String(req.headers["x-forwarded-proto"] || req.protocol)
             .split(",")[0].trim();
         const baseUrl = `${protocol}://${req.get("host")}`;
@@ -938,13 +981,11 @@ app.post(
                     );
                 }
 
-                // Do not hold the upload response while Google applies sharing.
-                // ThoVid playback uses the authenticated /stream route, so this
-                // permission update can safely finish in the background.
-                makePublic(fileId).catch(error => {
-                    console.error("Background video sharing error:", error.message);
-                });
             }
+
+            // This also repairs files found by an upload retry. Never publish a
+            // Firebase video record until Drive confirms the file is readable.
+            await makePublic(fileId);
 
             let thumbnailMeta = await findExistingThumbnail(uploadId);
             let thumbnailFileId = thumbnailMeta?.id || null;
@@ -984,12 +1025,10 @@ app.post(
                     );
                 }
 
-                // Thumbnail requests go through /thumbnail, which is also
-                // authenticated by this server. Public sharing is non-blocking.
-                makePublic(thumbnailFileId).catch(error => {
-                    console.error("Background thumbnail sharing error:", error.message);
-                });
             }
+
+            // Apply/repair sharing for both new and previously-created thumbnails.
+            if (thumbnailFileId) await makePublic(thumbnailFileId);
 
             cleanup(localVideo);
             localVideo = null;
