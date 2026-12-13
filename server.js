@@ -1299,7 +1299,7 @@ app.get(
 
             if (!res.headersSent) {
                 if (statusOf(error) === 404) {
-                    res.status(200).type("image/svg+xml").set("Cache-Control", "no-store").send(
+                    res.status(404).type("image/svg+xml").set("Cache-Control", "no-store").send(
                         '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><rect width="640" height="360" fill="#dedede"/><text x="320" y="185" text-anchor="middle" font-family="Arial,sans-serif" font-size="28" fill="#555">Thumbnail unavailable</text></svg>'
                     );
                 } else {
