@@ -33,11 +33,11 @@ jobs:
             const type = attrs.match(/\btype\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
             if (/\bsrc\s*=/.test(attrs) || (type && !["module", "text/javascript", "application/javascript"].includes(type))) continue;
             const extension = type === "module" ? "mjs" : "cjs";
-            const file = \`/tmp/thovid-inline-\${i}.\${extension}\`;
+            const file = "/tmp/thovid-inline-" + i + "." + extension;
             fs.writeFileSync(file, scripts[i][2]);
             execFileSync(process.execPath, ["--check", file], { stdio: "inherit" });
             checked++;
           }
           if (!checked) throw new Error("No inline JavaScript found.");
-          console.log(\`Checked \${checked} inline script(s).\`);
+          console.log("Checked " + checked + " inline script(s).");
           NODE
