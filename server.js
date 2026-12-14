@@ -2902,7 +2902,7 @@ app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), asyn
                 channelId:live.channelId, title:live.title || "Live stream",
                 description:live.description || "", mimeType:req.file.mimetype || "video/webm",
                 folderId, videoId:firebaseAdmin.database().ref("videos").push().key,
-                serverBase:(req.protocol + "://" + req.get("host")).replace(/\/+$/,""),
+                serverBase:("https://" + req.get("host")).replace(/\/+$/,""),
                 startedAt:Number(live.createdAt || Date.now()), status:"recording", chunks:{}
             };
             await ref.set(manifest);
