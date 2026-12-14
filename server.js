@@ -3005,6 +3005,7 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
     }
 });
 // ---------------- END THOVID_DURABLE_LIVE_RECORDING_V1 ----------------
+// Final MP4 conversion runs in the background after Drive has acknowledged every segment.
 
 
 app.post("/live/create", async (req, res) => {
