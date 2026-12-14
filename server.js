@@ -2790,7 +2790,14 @@ function liveRecordingRef(streamId) {
 }
 async function processLiveRecording(streamId) {
     if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return;
+    // Share the single FFmpeg/upload slot so a long live conversion cannot OOM
+    // the 512 MiB Render instance alongside an ordinary video upload.
+    if (activeUploads > 0) {
+        setTimeout(() => { void processLiveRecording(streamId); }, 15000);
+        return;
+    }
     liveRecordingWorkers.add(streamId);
+    activeUploads++;
     let assembledPath = null;
     let convertedPath = null;
     try {
@@ -2874,7 +2881,9 @@ async function processLiveRecording(streamId) {
     } finally {
         if (assembledPath) cleanup(assembledPath);
         if (convertedPath && convertedPath !== assembledPath) cleanup(convertedPath);
+        activeUploads = Math.max(0, activeUploads - 1);
         liveRecordingWorkers.delete(streamId);
+        pumpUploadQueue();
     }
 }
 
