@@ -2776,6 +2776,228 @@ app.get("/live/config", (req, res) => {
     });
 });
 
+
+// ---------------- THOVID_DURABLE_LIVE_RECORDING_V1 ----------------
+// Store MediaRecorder fragments privately in Drive during the broadcast.
+// The Render process assembles and converts them after the browser finishes.
+const liveRecordingChunkUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 12 * 1024 * 1024, files: 1, fields: 4, parts: 5 }
+});
+const liveRecordingWorkers = new Set();
+function liveRecordingRef(streamId) {
+    return firebaseAdmin.database().ref("liveRecordings").child(streamId);
+}
+async function processLiveRecording(streamId) {
+    if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return;
+    liveRecordingWorkers.add(streamId);
+    let assembledPath = null;
+    let convertedPath = null;
+    try {
+        const ref = liveRecordingRef(streamId);
+        const snap = await ref.get();
+        const job = snap.val();
+        if (!job || job.status === "complete") return;
+        const chunks = Object.entries(job.chunks || {})
+            .map(([index, item]) => ({ index:Number(index), ...item }))
+            .filter(item => Number.isSafeInteger(item.index) && item.fileId)
+            .sort((a,b) => a.index-b.index);
+        const expected = Number(job.chunkCount || 0);
+        if (!expected || chunks.length !== expected || chunks.some((item,index) => item.index !== index)) {
+            await ref.update({ status:"waiting-for-chunks", error:"Waiting for all recording segments to reach Google Drive.", updatedAt:Date.now() });
+            return;
+        }
+        await ref.update({ status:"processing", error:null, processingStartedAt:Date.now(), updatedAt:Date.now() });
+        const d = await getDrive();
+        const ext = /mp4/i.test(job.mimeType || "") ? "mp4" : "webm";
+        assembledPath = path.join(UPLOAD_DIR, "live-" + streamId + "-assembled." + ext);
+        for (let i=0;i<chunks.length;i++) {
+            const media = await d.files.get({ fileId:chunks[i].fileId, alt:"media" }, { responseType:"stream" });
+            await pipelineAsync(media.data, fs.createWriteStream(assembledPath, { flags:i===0 ? "w" : "a" }));
+        }
+        if (!fs.existsSync(assembledPath) || fs.statSync(assembledPath).size < 1024) {
+            throw new Error("The assembled recording is empty or incomplete.");
+        }
+        convertedPath = await convertVideoToMp4(assembledPath);
+        if (path.extname(convertedPath).toLowerCase() !== ".mp4" || !fs.existsSync(convertedPath) || fs.statSync(convertedPath).size < 1024) {
+            throw new Error("The completed MP4 did not pass file verification.");
+        }
+        const uploadId = "live-" + streamId;
+        let saved = await findExistingUpload(uploadId);
+        if (!saved) {
+            const created = await d.files.create({
+                requestBody: {
+                    name:(String(job.title || "ThoVid Live").replace(/[\\/]/g,"-").slice(0,100) || "ThoVid Live") + ".mp4",
+                    parents:[job.folderId],
+                    description:"Completed ThoVid livestream recording",
+                    appProperties:{ thovidUploadId:uploadId, thovidLiveStreamId:streamId }
+                },
+                media:{ mimeType:"video/mp4", body:fs.createReadStream(convertedPath) },
+                fields:"id,name,mimeType,size"
+            });
+            saved = created.data;
+        }
+        if (!saved?.id) throw new Error("Google Drive did not confirm the final MP4.");
+        await makePublic(saved.id);
+        const now = Date.now();
+        const video = {
+            title:job.title || "Live stream",
+            description:job.description || "Recorded live stream",
+            thumbnail:job.thumbnail || "",
+            thumbnailFileId:"",
+            videoUrl:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\/+$/,"") + "/stream/" + encodeURIComponent(saved.id),
+            serverBase:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\/+$/,""),
+            driveFileId:saved.id,
+            driveUrl:"https://drive.google.com/file/d/" + saved.id + "/view",
+            previewUrl:"https://drive.google.com/uc?export=view&id=" + saved.id,
+            premiumOnly:false, views:0, likes:0, dislikes:0, likedBy:{}, dislikedBy:{},
+            channelId:job.channelId, ownerId:job.ownerId, ownerEmail:job.ownerEmail || "",
+            uploaded:new Date(now).toISOString(), publishedAt:now, scheduledAt:null,
+            liveStream:true, liveStartedAt:Number(job.startedAt || job.createdAt || now),
+            endedAt:Number(job.endedAt || now),
+            liveDurationMs:Math.max(0, Number(job.endedAt || now)-Number(job.startedAt || job.createdAt || now)),
+            sourceMode:job.sourceMode || ""
+        };
+        if (!job.videoId) throw new Error("The recording manifest is missing its video record ID.");
+        await firebaseAdmin.database().ref("videos").child(job.videoId).set(video);
+        await ref.update({
+            status:"complete", fileId:saved.id, fileName:saved.name || "ThoVid Live.mp4",
+            fileSize:Number(saved.size) || fs.statSync(convertedPath).size,
+            videoId:job.videoId, completedAt:now, updatedAt:now, error:null
+        });
+        console.log("LIVE RECORDING COMPLETE:", {streamId, fileId:saved.id, chunks:chunks.length});
+    } catch (error) {
+        console.error("LIVE RECORDING PROCESSING ERROR:", streamId, error.stack || error);
+        await liveRecordingRef(streamId).update({
+            status:"failed", error:String(error.message || error).slice(0,500), updatedAt:Date.now()
+        }).catch(()=>{});
+    } finally {
+        if (assembledPath) cleanup(assembledPath);
+        if (convertedPath && convertedPath !== assembledPath) cleanup(convertedPath);
+        liveRecordingWorkers.delete(streamId);
+    }
+}
+
+app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), async (req,res) => {
+    try {
+        const user = await getBearerUser(req);
+        const streamId = String(req.body?.streamId || "");
+        const index = Number(req.body?.index);
+        if (!validLiveId(streamId) || !Number.isSafeInteger(index) || index < 0 || index > 200000 || !req.file?.buffer?.length) {
+            return res.status(400).json({success:false,error:"Invalid recording segment."});
+        }
+        const liveSnap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
+        if (!liveSnap.exists()) return res.status(404).json({success:false,error:"Livestream not found."});
+        const live = liveSnap.val();
+        if (live.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+            return res.status(403).json({success:false,error:"You cannot save this livestream."});
+        }
+        const ref = liveRecordingRef(streamId);
+        let manifestSnap = await ref.get();
+        let manifest = manifestSnap.val();
+        if (!manifest) {
+            const folderId = await createOrFindVideoFolder("Live " + streamId, "live-" + streamId);
+            manifest = {
+                streamId, ownerId:live.ownerId, ownerEmail:live.ownerEmail || user.email || "",
+                channelId:live.channelId, title:live.title || "Live stream",
+                description:live.description || "", mimeType:req.file.mimetype || "video/webm",
+                folderId, videoId:firebaseAdmin.database().ref("videos").push().key,
+                serverBase:(req.protocol + "://" + req.get("host")).replace(/\/+$/,""),
+                startedAt:Number(live.createdAt || Date.now()), status:"recording", chunks:{}
+            };
+            await ref.set(manifest);
+        }
+        if (manifest.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+            return res.status(403).json({success:false,error:"Recording owner mismatch."});
+        }
+        const prior = manifest.chunks?.[String(index)];
+        if (prior?.fileId) return res.json({success:true,index,fileId:prior.fileId,duplicate:true});
+        const d = await getDrive();
+        const chunkKey = streamId + "-" + index;
+        const existing = await findByAppProperty("thovidLiveChunkId", chunkKey);
+        let saved = existing.find(file => file.mimeType !== "application/vnd.google-apps.folder");
+        if (!saved) {
+            const created = await d.files.create({
+                requestBody:{
+                    name:"segment-" + String(index).padStart(8,"0") + ".bin",
+                    parents:[manifest.folderId],
+                    appProperties:{ thovidLiveChunkId:chunkKey, thovidLiveStreamId:streamId }
+                },
+                media:{ mimeType:"application/octet-stream", body:require("stream").Readable.from(req.file.buffer) },
+                fields:"id,name,size"
+            });
+            saved = created.data;
+        }
+        if (!saved?.id) throw new Error("Google Drive did not confirm this recording segment.");
+        await ref.child("chunks").child(String(index)).set({
+            fileId:saved.id, size:Number(saved.size) || req.file.size, savedAt:Date.now()
+        });
+        await ref.update({ status:"recording", mimeType:manifest.mimeType || req.file.mimetype || "video/webm", lastChunkAt:Date.now(), updatedAt:Date.now() });
+        res.json({success:true,index,fileId:saved.id});
+    } catch (error) {
+        console.error("LIVE CHUNK SAVE ERROR:", error.message);
+        res.status(error.message === "Sign in is required." ? 401 : (error.httpStatus || 500))
+            .json({success:false,error:error.message || "Could not save recording segment."});
+    }
+});
+
+app.post("/live/recording/finalize/:streamId", async (req,res) => {
+    try {
+        const user = await getBearerUser(req);
+        const streamId = String(req.params.streamId || "");
+        if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
+        const liveSnap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
+        if (!liveSnap.exists()) return res.status(404).json({success:false,error:"Livestream not found."});
+        const live = liveSnap.val();
+        if (live.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+            return res.status(403).json({success:false,error:"You cannot finalize this recording."});
+        }
+        const ref = liveRecordingRef(streamId);
+        const snap = await ref.get();
+        if (!snap.exists()) return res.status(409).json({success:false,error:"No recording segments have reached Google Drive."});
+        const chunkCount = Number(req.body?.chunkCount);
+        if (!Number.isSafeInteger(chunkCount) || chunkCount < 1 || chunkCount > 200000) {
+            return res.status(400).json({success:false,error:"Invalid recording segment count."});
+        }
+        await ref.update({
+            status:"finalizing", chunkCount, endedAt:Date.now(),
+            thumbnail:String(req.body?.thumbnail || "").slice(0,250000),
+            sourceMode:String(req.body?.sourceMode || "").slice(0,40),
+            updatedAt:Date.now(), error:null
+        });
+        void processLiveRecording(streamId);
+        res.status(202).json({success:true,status:"finalizing"});
+    } catch (error) {
+        res.status(error.message === "Sign in is required." ? 401 : 500)
+            .json({success:false,error:error.message || "Could not finalize the recording."});
+    }
+});
+
+app.get("/live/recording/status/:streamId", async (req,res) => {
+    try {
+        const user = await getBearerUser(req);
+        const streamId = String(req.params.streamId || "");
+        if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
+        const snap = await liveRecordingRef(streamId).get();
+        if (!snap.exists()) return res.status(404).json({success:false,error:"Recording not found."});
+        const job = snap.val();
+        if (job.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+            return res.status(403).json({success:false,error:"Not allowed."});
+        }
+        res.set("Cache-Control","no-store").json({
+            success:true,status:job.status,
+            chunkCount:Object.keys(job.chunks || {}).length,
+            chunkExpected:Number(job.chunkCount || 0),
+            fileId:job.fileId || null,fileName:job.fileName || null,
+            videoId:job.videoId || null,error:job.error || null
+        });
+    } catch (error) {
+        res.status(401).json({success:false,error:error.message || "Could not read recording status."});
+    }
+});
+// ---------------- END THOVID_DURABLE_LIVE_RECORDING_V1 ----------------
+
+
 app.post("/live/create", async (req, res) => {
     try {
         const user = await getBearerUser(req);
@@ -3217,6 +3439,19 @@ server.on("close", () => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
+    if (firebaseAdminReady) {
+        setTimeout(async () => {
+            try {
+                const snap = await firebaseAdmin.database().ref("liveRecordings").get();
+                const jobs = snap.val() || {};
+                for (const [id, job] of Object.entries(jobs)) {
+                    if (job && ["finalizing","processing"].includes(job.status)) void processLiveRecording(id);
+                }
+            } catch (error) {
+                console.warn("Live recording recovery scan failed:", error.message);
+            }
+        }, 5000);
+    }
     const address = server.address();
     console.log("ThoVid server started and accepting connections.");
     console.log("Bound address:", typeof address === "object" && address ? address.address : "unknown");
