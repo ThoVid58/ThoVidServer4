@@ -1,4 +1,4 @@
-name: Validate server JavaScript
+name: Validate ThoVid JavaScript
 on:
   push:
     branches: [main]
@@ -9,8 +9,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ThoVid58/thovid58.github.io
+          ref: main
+          path: website
       - uses: actions/setup-node@v4
         with:
           node-version: 20
       - name: Check server syntax
         run: node --check server.js
+      - name: Check active website inline JavaScript
+        working-directory: website
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+          const html = fs.readFileSync("index.html", "utf8");
+          const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+          let checked = 0;
+          for (let i = 0; i < scripts.length; i++) {
+            const attrs = scripts[i][1];
+            const type = attrs.match(/\btype\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
+            if (/\bsrc\s*=/.test(attrs) || (type && !["module", "text/javascript", "application/javascript"].includes(type))) continue;
+            const extension = type === "module" ? "mjs" : "cjs";
+            const file = \`/tmp/thovid-inline-\${i}.\${extension}\`;
+            fs.writeFileSync(file, scripts[i][2]);
+            execFileSync(process.execPath, ["--check", file], { stdio: "inherit" });
+            checked++;
+          }
+          if (!checked) throw new Error("No inline JavaScript found.");
+          console.log(\`Checked \${checked} inline script(s).\`);
+          NODE
