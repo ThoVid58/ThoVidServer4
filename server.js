@@ -3000,11 +3000,48 @@ async function processLiveRecording(streamId) {
             return;
         }
 
-        const chunks = Object.entries(job.chunks || {})
+        const d = await getDrive();
+
+        // Re-scan the livestream's Google Drive folder before rendering. This
+        // repairs missing Firebase chunk references when a segment upload reached
+        // Drive but the server restarted before its manifest write completed.
+        const safeFolderId = String(job.folderId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+        if (safeFolderId) {
+            const q = "'" + safeFolderId + "' in parents and trashed=false and appProperties has { key='thovidLiveStreamId' and value='" + streamId + "' }";
+            let pageToken = undefined;
+            do {
+                const page = await d.files.list({
+                    q,
+                    spaces:"drive",
+                    pageSize:1000,
+                    pageToken,
+                    fields:"nextPageToken,files(id,name,mimeType,size)"
+                });
+                for (const file of page.data.files || []) {
+                    const match = String(file.name || "").match(/^segment-(\\d+)\\.bin$/i);
+                    if (!match || file.mimeType === "application/vnd.google-apps.folder") continue;
+                    const index = Number(match[1]);
+                    if (!Number.isSafeInteger(index)) continue;
+                    if (!job.chunks?.[String(index)]?.fileId) {
+                        await ref.child("chunks").child(String(index)).set({
+                            fileId:file.id,
+                            size:Number(file.size) || 0,
+                            savedAt:Date.now(),
+                            recoveredFromDriveFolder:true
+                        });
+                    }
+                }
+                pageToken = page.data.nextPageToken || undefined;
+            } while (pageToken);
+        }
+
+        const refreshedSnap = await ref.get();
+        const refreshedJob = refreshedSnap.val() || job;
+        const chunks = Object.entries(refreshedJob.chunks || {})
             .map(([index, item]) => ({ index:Number(index), ...item }))
             .filter(item => Number.isSafeInteger(item.index) && item.fileId)
             .sort((a,b) => a.index-b.index);
-        const expected = Number(job.chunkCount || 0);
+        const expected = Number(refreshedJob.chunkCount || 0);
         if (!expected || chunks.length !== expected || chunks.some((item,index) => item.index !== index)) {
             await ref.update({
                 status:"waiting-for-chunks",
@@ -3022,7 +3059,6 @@ async function processLiveRecording(streamId) {
             retryCount:Number(job.retryCount || 0)
         });
 
-        const d = await getDrive();
         const uploadId = "live-" + streamId;
         let saved = await findExistingUpload(uploadId);
 
