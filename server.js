@@ -3037,6 +3037,7 @@ async function processLiveRecording(streamId) {
 
         const refreshedSnap = await ref.get();
         const refreshedJob = refreshedSnap.val() || job;
+        job.chunks = refreshedJob.chunks || {};
         const chunks = Object.entries(refreshedJob.chunks || {})
             .map(([index, item]) => ({ index:Number(index), ...item }))
             .filter(item => Number.isSafeInteger(item.index) && item.fileId)
