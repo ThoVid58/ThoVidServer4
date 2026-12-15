@@ -1113,22 +1113,23 @@ async function isAuthorizedMediaDeleter(user) {
     return snap.exists() && snap.val() === true;
 }
 
-async function verifyOwnedVideoFile(req, fileId) {
+async function verifyOwnedVideoFile(req, fileId, requestedVideoId = "") {
     const user = await getBearerUser(req);
     const snap = await firebaseAdmin.database().ref("videos").get();
-    // The active server may clean up a video originally uploaded through an
-    // offline Render host. Ownership is verified against the Firebase video record;
-    // Drive deletion is performed with this server's configured Drive credentials.
-    const entry = Object.entries(snap.val() || {}).find(([, v]) =>
-        v && String(v.driveFileId || "") === fileId
-    );
-
+    const key = String(requestedVideoId || "").trim();
+    let entry = null;
+    if (key && !/[.#$\[\]\/]/.test(key)) {
+        const keyedVideo = snap.child(key).val();
+        if (keyedVideo && String(keyedVideo.driveFileId || "") === fileId) entry = [key, keyedVideo];
+    }
     if (!entry) {
-        const error = new Error("Video record not found.");
+        entry = Object.entries(snap.val() || {}).find(([, v]) => v && String(v.driveFileId || "") === fileId) || null;
+    }
+    if (!entry) {
+        const error = new Error("Video record not found for the supplied Firebase key and Drive file ID.");
         error.httpStatus = 404;
         throw error;
     }
-
     const isOwner = entry[1].ownerId === user.uid;
     const isModerator = !isOwner && await isAuthorizedMediaDeleter(user);
     if (!isOwner && !isModerator) {
@@ -1274,7 +1275,7 @@ app.delete("/delete/:fileId", async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid Google Drive video file ID." });
         }
 
-        const { video, videoId, isModerator } = await verifyOwnedVideoFile(req, fileId);
+        const { video, videoId, isModerator } = await verifyOwnedVideoFile(req, fileId, req.query.videoId);
         const result = await deleteDriveAssetsForVideo(video);
 
         res.set("Cache-Control", "no-store").json({
