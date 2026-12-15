@@ -2921,14 +2921,64 @@ const liveRecordingWorkers = new Set();
 function liveRecordingRef(streamId) {
     return firebaseAdmin.database().ref("liveRecordings").child(streamId);
 }
+async function cleanupLiveRecordingChunks(streamId, job) {
+    const chunks = Object.values(job?.chunks || {});
+    const ids = [...new Set(chunks.map(item => item?.fileId).filter(Boolean))];
+    if (!ids.length) {
+        await liveRecordingRef(streamId).update({ chunks:null, chunksDeletedAt:Date.now(), cleanupPending:false });
+        return;
+    }
+
+    const d = await getDrive();
+    for (const fileId of ids) {
+        try {
+            await d.files.delete({ fileId });
+        } catch (error) {
+            const status = Number(error?.code || error?.response?.status || 0);
+            // A chunk already deleted by an earlier cleanup attempt is success.
+            if (status !== 404) throw error;
+        }
+    }
+    // Clear the manifest's chunk references only after every Drive deletion succeeds.
+    await liveRecordingRef(streamId).update({
+        chunks:null,
+        chunksDeletedAt:Date.now(),
+        cleanupPending:false
+    });
+}
+
+async function verifyExistingLiveMp4(d, fileId, streamId) {
+    const metadata = await d.files.get({
+        fileId,
+        fields:"id,name,mimeType,size,trashed"
+    });
+    const file = metadata.data;
+    if (!file || file.trashed || file.mimeType !== "video/mp4" || Number(file.size || 0) < 1024) {
+        throw new Error("The previously uploaded MP4 is missing, incomplete, or not an MP4.");
+    }
+
+    const checkPath = path.join(UPLOAD_DIR, "live-" + streamId + "-verify-" + crypto.randomBytes(5).toString("hex") + ".mp4");
+    try {
+        const media = await d.files.get({ fileId, alt:"media" }, { responseType:"stream" });
+        await pipelineAsync(media.data, fs.createWriteStream(checkPath));
+        if (!fs.existsSync(checkPath) || fs.statSync(checkPath).size < 1024) {
+            throw new Error("The existing Google Drive MP4 is empty or incomplete.");
+        }
+        const streams = await probeVideoStreams(checkPath);
+        if (!streams.videoCodec) throw new Error("The existing Google Drive MP4 has no readable video stream.");
+        return file;
+    } finally {
+        cleanup(checkPath);
+    }
+}
+
 async function processLiveRecording(streamId) {
     if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return;
-    // Share the single FFmpeg/upload slot so a long live conversion cannot OOM
-    // the 512 MiB Render instance alongside an ordinary video upload.
     if (activeUploads > 0) {
         setTimeout(() => { void processLiveRecording(streamId); }, 15000);
         return;
     }
+
     liveRecordingWorkers.add(streamId);
     activeUploads++;
     let assembledPath = null;
@@ -2937,34 +2987,76 @@ async function processLiveRecording(streamId) {
         const ref = liveRecordingRef(streamId);
         const snap = await ref.get();
         const job = snap.val();
-        if (!job || job.status === "complete") return;
+        if (!job) return;
+
+        // A completed MP4 is never rendered again. Only retry leftover chunk cleanup.
+        if (job.status === "complete") {
+            if (job.cleanupPending === true || Object.keys(job.chunks || {}).length) {
+                try { await cleanupLiveRecordingChunks(streamId, job); }
+                catch (cleanupError) {
+                    console.warn("LIVE RECORDING BIN CLEANUP WILL RETRY:", streamId, cleanupError.message);
+                }
+            }
+            return;
+        }
+
         const chunks = Object.entries(job.chunks || {})
             .map(([index, item]) => ({ index:Number(index), ...item }))
             .filter(item => Number.isSafeInteger(item.index) && item.fileId)
             .sort((a,b) => a.index-b.index);
         const expected = Number(job.chunkCount || 0);
         if (!expected || chunks.length !== expected || chunks.some((item,index) => item.index !== index)) {
-            await ref.update({ status:"waiting-for-chunks", error:"Waiting for all recording segments to reach Google Drive.", updatedAt:Date.now() });
+            await ref.update({
+                status:"waiting-for-chunks",
+                error:"Waiting for all recording segments to reach Google Drive.",
+                updatedAt:Date.now()
+            });
             return;
         }
-        await ref.update({ status:"processing", error:null, processingStartedAt:Date.now(), updatedAt:Date.now() });
+
+        await ref.update({
+            status:"processing",
+            error:null,
+            processingStartedAt:Date.now(),
+            updatedAt:Date.now(),
+            retryCount:Number(job.retryCount || 0)
+        });
+
         const d = await getDrive();
-        const ext = /mp4/i.test(job.mimeType || "") ? "mp4" : "webm";
-        assembledPath = path.join(UPLOAD_DIR, "live-" + streamId + "-assembled." + ext);
-        for (let i=0;i<chunks.length;i++) {
-            const media = await d.files.get({ fileId:chunks[i].fileId, alt:"media" }, { responseType:"stream" });
-            await pipelineAsync(media.data, fs.createWriteStream(assembledPath, { flags:i===0 ? "w" : "a" }));
-        }
-        if (!fs.existsSync(assembledPath) || fs.statSync(assembledPath).size < 1024) {
-            throw new Error("The assembled recording is empty or incomplete.");
-        }
-        convertedPath = await convertVideoToMp4(assembledPath);
-        if (path.extname(convertedPath).toLowerCase() !== ".mp4" || !fs.existsSync(convertedPath) || fs.statSync(convertedPath).size < 1024) {
-            throw new Error("The completed MP4 did not pass file verification.");
-        }
         const uploadId = "live-" + streamId;
         let saved = await findExistingUpload(uploadId);
+
+        // If a prior attempt uploaded the MP4 but crashed before updating Firebase,
+        // validate that Drive file and finish publishing it without encoding again.
+        if (saved) {
+            try {
+                saved = await verifyExistingLiveMp4(d, saved.id, streamId);
+            } catch (verifyError) {
+                console.warn("Discarding an incomplete prior livestream MP4:", verifyError.message);
+                await d.files.delete({ fileId:saved.id }).catch(() => {});
+                saved = null;
+            }
+        }
+
         if (!saved) {
+            const ext = /mp4/i.test(job.mimeType || "") ? "mp4" : "webm";
+            assembledPath = path.join(UPLOAD_DIR, "live-" + streamId + "-assembled." + ext);
+            for (let i=0;i<chunks.length;i++) {
+                const media = await d.files.get({ fileId:chunks[i].fileId, alt:"media" }, { responseType:"stream" });
+                await pipelineAsync(media.data, fs.createWriteStream(assembledPath, { flags:i===0 ? "w" : "a" }));
+            }
+            if (!fs.existsSync(assembledPath) || fs.statSync(assembledPath).size < 1024) {
+                throw new Error("The assembled recording is empty or incomplete.");
+            }
+
+            convertedPath = await convertVideoToMp4(assembledPath);
+            if (path.extname(convertedPath).toLowerCase() !== ".mp4" ||
+                !fs.existsSync(convertedPath) || fs.statSync(convertedPath).size < 1024) {
+                throw new Error("The completed MP4 did not pass file verification.");
+            }
+            const outputStreams = await probeVideoStreams(convertedPath);
+            if (!outputStreams.videoCodec) throw new Error("The completed MP4 does not contain a readable video stream.");
+
             const created = await d.files.create({
                 requestBody: {
                     name:(String(job.title || "ThoVid Live").replace(/[\\/]/g,"-").slice(0,100) || "ThoVid Live") + ".mp4",
@@ -2977,16 +3069,18 @@ async function processLiveRecording(streamId) {
             });
             saved = created.data;
         }
+
         if (!saved?.id) throw new Error("Google Drive did not confirm the final MP4.");
         await makePublic(saved.id);
+
         const now = Date.now();
         const video = {
             title:job.title || "Live stream",
             description:job.description || "Recorded live stream",
             thumbnail:job.thumbnail || "",
             thumbnailFileId:"",
-            videoUrl:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\/+$/,"") + "/stream/" + encodeURIComponent(saved.id),
-            serverBase:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\/+$/,""),
+            videoUrl:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\\/+$/,"") + "/stream/" + encodeURIComponent(saved.id),
+            serverBase:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\\/+$/,""),
             driveFileId:saved.id,
             driveUrl:"https://drive.google.com/file/d/" + saved.id + "/view",
             previewUrl:"https://drive.google.com/uc?export=view&id=" + saved.id,
@@ -2999,17 +3093,38 @@ async function processLiveRecording(streamId) {
             sourceMode:job.sourceMode || ""
         };
         if (!job.videoId) throw new Error("The recording manifest is missing its video record ID.");
+
+        // Publish the video record before marking the job complete or deleting any chunks.
         await firebaseAdmin.database().ref("videos").child(job.videoId).set(video);
         await ref.update({
-            status:"complete", fileId:saved.id, fileName:saved.name || "ThoVid Live.mp4",
-            fileSize:Number(saved.size) || fs.statSync(convertedPath).size,
-            videoId:job.videoId, completedAt:now, updatedAt:now, error:null
+            status:"complete",
+            fileId:saved.id,
+            fileName:saved.name || "ThoVid Live.mp4",
+            fileSize:Number(saved.size) || 0,
+            videoId:job.videoId,
+            completedAt:now,
+            updatedAt:now,
+            error:null,
+            cleanupPending:true
         });
+
+        // BIN files are deleted only after the MP4 exists in Drive and the
+        // corresponding ThoVid video record has been saved successfully.
+        try {
+            await cleanupLiveRecordingChunks(streamId, { ...job, chunks:job.chunks || {} });
+        } catch (cleanupError) {
+            console.warn("LIVE RECORDING BIN CLEANUP WILL RETRY:", streamId, cleanupError.message);
+        }
+
         console.log("LIVE RECORDING COMPLETE:", {streamId, fileId:saved.id, chunks:chunks.length});
     } catch (error) {
         console.error("LIVE RECORDING PROCESSING ERROR:", streamId, error.stack || error);
+        // Keep every source chunk. A later status check or server restart retries it.
         await liveRecordingRef(streamId).update({
-            status:"failed", error:String(error.message || error).slice(0,500), updatedAt:Date.now()
+            status:"failed",
+            retryCount:firebaseAdmin.database.ServerValue.increment(1),
+            error:String(error.message || error).slice(0,500),
+            updatedAt:Date.now()
         }).catch(()=>{});
     } finally {
         if (assembledPath) cleanup(assembledPath);
@@ -3126,6 +3241,9 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
         if (job.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
             return res.status(403).json({success:false,error:"Not allowed."});
         }
+        // Returning to the recording status page retries a previously interrupted
+        // render. A completed MP4 only triggers any pending BIN cleanup.
+        if (["failed","complete"].includes(job.status)) void processLiveRecording(streamId);
         res.set("Cache-Control","no-store").json({
             success:true,status:job.status,
             chunkCount:Object.keys(job.chunks || {}).length,
@@ -3588,7 +3706,13 @@ server.listen(PORT, "0.0.0.0", () => {
                 const snap = await firebaseAdmin.database().ref("liveRecordings").get();
                 const jobs = snap.val() || {};
                 for (const [id, job] of Object.entries(jobs)) {
-                    if (job && ["finalizing","processing"].includes(job.status)) void processLiveRecording(id);
+                    if (!job) continue;
+                    const hasChunks = Object.keys(job.chunks || {}).length > 0;
+                    const readyToRetry = Number(job.chunkCount || 0) > 0 && hasChunks &&
+                        ["finalizing","processing","failed"].includes(job.status);
+                    const needsBinCleanup = job.status === "complete" &&
+                        (job.cleanupPending === true || hasChunks);
+                    if (readyToRetry || needsBinCleanup) void processLiveRecording(id);
                 }
             } catch (error) {
                 console.warn("Live recording recovery scan failed:", error.message);
