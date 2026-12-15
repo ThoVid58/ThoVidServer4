@@ -2455,6 +2455,138 @@ async function removeOwnedDriveVideo(d, video) {
     }
 }
 
+// Authenticated server-side moderation action. This avoids partial browser writes
+// being rejected by Realtime Database rules on related records.
+app.post("/moderation/apply-content-action", async (req, res) => {
+    try {
+        if (!firebaseAdminReady) {
+            return res.status(503).json({success:false,error:"Firebase Admin is not configured on this server."});
+        }
+        const moderator = await getBearerUser(req);
+        if (!(await isAuthorizedMediaDeleter(moderator))) {
+            return res.status(403).json({success:false,error:"Moderator access required."});
+        }
+        const type = String(req.body?.type || "");
+        const target = String(req.body?.target || "").trim();
+        const action = String(req.body?.action || "");
+        const reason = String(req.body?.reason || "").trim().slice(0,2000);
+        if (!["video","channel"].includes(type) || !/^[A-Za-z0-9_-]{1,128}$/.test(target)) {
+            return res.status(400).json({success:false,error:"Invalid moderation target."});
+        }
+        if (!reason) return res.status(400).json({success:false,error:"A moderation reason is required."});
+        if ((type === "video" && action !== "remove") ||
+            (type === "channel" && !["ban","terminate"].includes(action))) {
+            return res.status(400).json({success:false,error:"Invalid moderation action."});
+        }
+
+        const db = firebaseAdmin.database();
+        const targetRef = db.ref(type === "video" ? "videos/" + target : "channels/" + target);
+        const targetSnap = await targetRef.get();
+        if (!targetSnap.exists()) return res.status(404).json({success:false,error:"That content no longer exists."});
+        const item = targetSnap.val() || {};
+        if (item.terminated === true) return res.status(409).json({success:false,error:"That content is already terminated."});
+        if (item.banned === true && Number(item.ban?.expiresAt || 0) > Date.now()) {
+            return res.status(409).json({success:false,error:"That content is already banned."});
+        }
+
+        const now = Date.now();
+        const updates = {};
+        let matchedVideos = 0;
+        if (type === "video") {
+            if (item.driveFileId) await deleteDriveAssetsForVideo(item);
+            updates["videos/" + target] = null;
+            updates["videoComments/" + target] = null;
+            const reportsSnap = await db.ref("videoReports").get();
+            for (const [reportId, report] of Object.entries(reportsSnap.val() || {})) {
+                if (report?.videoId === target) updates["videoReports/" + reportId] = null;
+            }
+            if (item.ownerId) {
+                updates["moderationBans/" + item.ownerId + "/" + target] = {
+                    type:"video", reason, days:0, createdAt:now, expiresAt:0,
+                    moderatorUid:moderator.uid, moderatorEmail:moderator.email || "",
+                    videoTitle:item.title || "Untitled"
+                };
+            }
+        } else if (action === "ban") {
+            const days = Number(req.body?.days);
+            if (!Number.isInteger(days) || days < 1 || days > 3650) {
+                return res.status(400).json({success:false,error:"Ban days must be a whole number between 1 and 3650."});
+            }
+            updates["channels/" + target + "/banned"] = true;
+            updates["channels/" + target + "/ban"] = {
+                type:"channel", reason, days, createdAt:now, expiresAt:now + days * 86400000,
+                moderatorUid:moderator.uid, moderatorEmail:moderator.email || ""
+            };
+            if (item.ownerId) {
+                updates["premiumEntitlements/" + item.ownerId + "/active"] = false;
+                updates["premiumEntitlements/" + item.ownerId + "/status"] = "REVOKED";
+                updates["premiumEntitlements/" + item.ownerId + "/revokedAt"] = now;
+                updates["premiumEntitlements/" + item.ownerId + "/revokedBy"] = moderator.uid;
+                updates["premiumEntitlements/" + item.ownerId + "/revokedReason"] = "account-banned";
+                updates["premiumEntitlements/" + item.ownerId + "/updatedAt"] = now;
+            }
+        } else {
+            if (!item.ownerId) return res.status(409).json({success:false,error:"This channel has no owner UID. Cannot safely terminate this account."});
+            updates["channels/" + target + "/banned"] = null;
+            updates["channels/" + target + "/ban"] = null;
+            updates["channels/" + target + "/terminated"] = true;
+            updates["channels/" + target + "/terminationReason"] = reason;
+            updates["channels/" + target + "/terminatedAt"] = now;
+            updates["channels/" + target + "/terminatedBy"] = moderator.uid;
+            updates["channels/" + target + "/terminationByEmail"] = moderator.email || "";
+            updates["premiumEntitlements/" + item.ownerId + "/active"] = false;
+            updates["premiumEntitlements/" + item.ownerId + "/status"] = "REVOKED";
+            updates["premiumEntitlements/" + item.ownerId + "/revokedAt"] = now;
+            updates["premiumEntitlements/" + item.ownerId + "/revokedBy"] = moderator.uid;
+            updates["premiumEntitlements/" + item.ownerId + "/revokedReason"] = "account-terminated";
+            updates["premiumEntitlements/" + item.ownerId + "/updatedAt"] = now;
+            const videosSnap = await db.ref("videos").get();
+            for (const [videoId, video] of Object.entries(videosSnap.val() || {})) {
+                if (!video) continue;
+                if (String(video.channelId || "") !== target && String(video.ownerId || "") !== String(item.ownerId)) continue;
+                updates["videos/" + videoId + "/terminated"] = true;
+                updates["videos/" + videoId + "/terminatedAt"] = now;
+                updates["videos/" + videoId + "/terminationReason"] = reason;
+                matchedVideos++;
+            }
+        }
+
+        if (item.ownerId) {
+            const noticeKey = db.ref("users/" + item.ownerId + "/notifications").push().key;
+            const terminated = type === "channel" && action === "terminate";
+            updates["users/" + item.ownerId + "/notifications/" + noticeKey] = {
+                title:type === "video" ? "Your video was removed" : (terminated ? "Your channel and account were terminated" : "Channel banned"),
+                message:type === "video"
+                    ? "Your video '" + (item.title || "Untitled") + "' was permanently removed. Reason: " + reason
+                    : (terminated
+                        ? "Your channel and account have been terminated. A moderator may manually delete the account data. Reason: " + reason
+                        : "Your channel was banned for " + Number(req.body.days) + " days. After the ban ends, you must accept the Terms of Service before using ThoVid again. Reason: " + reason),
+                type:"takedown", videoId:"", channelId:target,
+                videoTitle:type === "video" ? (item.title || "Untitled") : "",
+                reason, senderUid:moderator.uid, senderChannelId:"", createdAt:now, read:false
+            };
+        }
+
+        await db.ref().update(updates);
+        let artworkWarning = "";
+        if (type === "channel" && action === "terminate") {
+            try {
+                await deleteChannelArtwork(target, item);
+                await targetRef.update({profilePic:null,profilePicDriveFileId:null,profilePicDriveFolderId:null,
+                    banner:null,bannerDriveFileId:null,bannerDriveFolderId:null});
+            } catch (cleanupError) {
+                console.error("TERMINATED CHANNEL ARTWORK CLEANUP:", cleanupError.message);
+                artworkWarning = " Channel termination succeeded, but artwork cleanup needs retry: " + cleanupError.message;
+            }
+        }
+        return res.json({success:true,action,type,target,matchedVideos,artworkWarning});
+    } catch (error) {
+        console.error("MODERATION ACTION ERROR:", error.message);
+        return res.status(error.httpStatus || (error.message === "Sign in is required." ? 401 : 500))
+            .json({success:false,error:error.message || "Could not complete moderation action."});
+    }
+});
+
 // Moderator-only permanent removal for a terminated ThoVid account.
 // This runs on the currently active server and cleans media from any historical
 // upload host, provided this server is configured with the same Google Drive account.
