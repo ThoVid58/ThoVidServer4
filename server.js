@@ -917,7 +917,9 @@ app.post(
                 thumbnailBytes: Number(thumbnailFile?.size) || 0
             });
 
-            // Use the same ID the browser sends in X-ThoVid-Upload-Id. The upload-status\n            // endpoint is polled with that ID after a proxy/network interruption.\n            uploadId = safeUploadId(req.headers["x-thovid-upload-id"] || req.body.uploadId || req.thovidUploadQueueId);
+            // Use the same ID the browser sends in X-ThoVid-Upload-Id.
+            // The upload-status endpoint is polled with that ID after a proxy/network interruption.
+            uploadId = safeUploadId(req.headers["x-thovid-upload-id"] || req.body.uploadId || req.thovidUploadQueueId);
             rememberUploadState(uploadId, { status: "processing" });
             const d = await getDrive();
 
