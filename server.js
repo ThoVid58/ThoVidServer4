@@ -830,6 +830,9 @@ app.get("/health", (req, res) => {
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
+        queuedUploads: uploadQueue.length,
+        queueIds: uploadQueue.map(item => item.id),
+        queueStatesTracked: uploadQueueStates.size,
         playbackQuality: "mp4-h264-aac",
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
@@ -849,7 +852,22 @@ app.get("/upload/status/:uploadId", async (req, res) => {
             return res.status(400).json({ success: false, error: "Invalid upload ID." });
         }
 
-        const queueState = uploadQueueStates.get(uploadId);
+        let queueState = uploadQueueStates.get(uploadId);
+        if (queueState?.status === "queued") {
+            const queueIndex = uploadQueue.findIndex(item =>
+                item.id === uploadId &&
+                !item.cancelled &&
+                !item.req.aborted &&
+                !item.res.destroyed
+            );
+            if (queueIndex < 0) {
+                uploadQueueStates.delete(uploadId);
+                queueState = null;
+            } else {
+                queueState = { ...queueState, position: queueIndex + 1, updatedAt: Date.now() };
+                uploadQueueStates.set(uploadId, queueState);
+            }
+        }
         if (queueState?.status === "queued" || queueState?.status === "receiving" || queueState?.status === "uploading") {
             return res.status(202)
                 .set("Cache-Control", "no-store")
@@ -961,11 +979,36 @@ app.get("/upload/status/:uploadId", async (req, res) => {
 
 app.get("/upload/queue-status/:uploadId", (req, res) => {
     const id = String(req.params.uploadId || "").slice(0, 120);
-    const state = uploadQueueStates.get(id);
+    let state = uploadQueueStates.get(id);
     res.set("Cache-Control", "no-store");
+
+    // Never trust a cached "queued" label by itself. The ID must still map
+    // to a live request physically present in the FIFO queue.
+    if (state?.status === "queued") {
+        const index = uploadQueue.findIndex(item =>
+            item.id === id &&
+            !item.cancelled &&
+            !item.req.aborted &&
+            !item.res.destroyed
+        );
+        if (index < 0) {
+            uploadQueueStates.delete(id);
+            state = null;
+        } else {
+            state = {
+                ...state,
+                status: "queued",
+                position: index + 1,
+                updatedAt: Date.now()
+            };
+            uploadQueueStates.set(id, state);
+        }
+    }
+
     if (!state) return res.json({
         success: true,
         status: "not-found",
+        position: 0,
         activeUploads,
         capacity: getAdaptiveUploadLimit()
     });
