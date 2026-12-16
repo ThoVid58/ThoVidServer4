@@ -92,16 +92,10 @@ app.use((req, res, next) => {
     res.setHeader("Vary", "Origin, Access-Control-Request-Headers");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
     const requestedHeaders = String(req.headers["access-control-request-headers"] || "");
-    const allowedHeaders = new Set([
-        "authorization", "content-type", "range", "accept",
-        "x-requested-with", "x-thovid-upload-id"
-    ]);
-    const requestedAllowed = requestedHeaders.split(",").map(value => value.trim().toLowerCase())
-        .filter(Boolean).every(value => allowedHeaders.has(value));
+    // The origin is explicitly allow-listed above, so echo the browser's
+    // requested header names instead of maintaining a brittle partial list.
     res.setHeader("Access-Control-Allow-Headers",
-        requestedHeaders && requestedAllowed
-            ? requestedHeaders
-            : "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id");
+        requestedHeaders || "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id");
     res.setHeader("Access-Control-Expose-Headers",
         "Content-Length, Content-Range, Accept-Ranges, Content-Type");
     res.setHeader("Access-Control-Max-Age", "86400");
@@ -110,7 +104,6 @@ app.use((req, res, next) => {
     }
     if (req.method === "OPTIONS") {
         if (origin && !THOVID_ALLOWED_ORIGINS.has(origin)) return res.sendStatus(403);
-        if (!requestedAllowed) return res.sendStatus(403);
         return res.status(204).end();
     }
     next();
