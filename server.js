@@ -384,6 +384,23 @@ function getAdaptiveUploadLimit() {
 }
 
 function refreshUploadQueuePositions() {
+    // Purge dead queued requests before publishing positions. A cancelled
+    // browser request must not remain as a ghost entry in the FIFO queue.
+    for (let index = uploadQueue.length - 1; index >= 0; index--) {
+        const item = uploadQueue[index];
+        if (!item.cancelled && !item.req.aborted && !item.res.destroyed) continue;
+        uploadQueue.splice(index, 1);
+        item.cancelled = true;
+        uploadQueueStates.set(item.id, {
+            status: "cancelled",
+            position: 0,
+            activeUploads,
+            capacity: getAdaptiveUploadLimit(),
+            error: "Upload was cancelled before it started.",
+            updatedAt: Date.now()
+        });
+    }
+
     uploadQueue.forEach((item, index) => {
         uploadQueueStates.set(item.id, {
             status: "queued",
@@ -398,12 +415,24 @@ function refreshUploadQueuePositions() {
 function pumpUploadQueue() {
     while (uploadQueue.length && activeUploads < getAdaptiveUploadLimit()) {
         const item = uploadQueue.shift();
-        if (item.cancelled || item.res.destroyed || item.req.aborted) continue;
+        if (item.cancelled || item.res.destroyed || item.req.aborted) {
+            item.cancelled = true;
+            uploadQueueStates.set(item.id, {
+                status: "cancelled",
+                position: 0,
+                activeUploads,
+                capacity: getAdaptiveUploadLimit(),
+                error: "Upload was cancelled before it started.",
+                updatedAt: Date.now()
+            });
+            continue;
+        }
+        item.started = true;
         activeUploads++;
         item.req.thovidUploadStartedAt = Date.now();
         item.req.thovidQueueWaitMs = Date.now() - item.queuedAt;
         uploadQueueStates.set(item.id, {
-            status: "uploading",
+            status: "receiving",
             position: 0,
             activeUploads,
             capacity: getAdaptiveUploadLimit(),
@@ -426,7 +455,14 @@ function pumpUploadQueue() {
 function uploadGate(req, res, next) {
     const id = String(req.headers["x-thovid-upload-id"] || crypto.randomUUID()).slice(0, 120);
     req.thovidUploadQueueId = id;
-    const item = { id, req, res, next, queuedAt: Date.now(), cancelled: false, released: false };
+    const item = {
+        id, req, res, next,
+        queuedAt: Date.now(),
+        cancelled: false,
+        released: false,
+        started: false
+    };
+
     // Keep queue-status memory bounded on long-running instances.
     if (uploadQueueStates.size > 1000) {
         const cutoff = Date.now() - 60 * 60 * 1000;
@@ -435,6 +471,29 @@ function uploadGate(req, res, next) {
             if (uploadQueueStates.size <= 900) break;
         }
     }
+
+    const cancelQueuedRequest = reason => {
+        if (item.cancelled) return;
+        item.cancelled = true;
+        const index = uploadQueue.indexOf(item);
+        if (index >= 0) uploadQueue.splice(index, 1);
+
+        uploadQueueStates.set(id, {
+            status: "cancelled",
+            position: 0,
+            activeUploads,
+            capacity: getAdaptiveUploadLimit(),
+            error: reason || "Upload was cancelled.",
+            updatedAt: Date.now()
+        });
+
+        // If this request had already entered Multer, free its concurrency
+        // slot immediately. The release callback is idempotent.
+        if (item.started && req.releaseUploadGate) req.releaseUploadGate();
+        refreshUploadQueuePositions();
+        pumpUploadQueue();
+    };
+
     uploadQueueStates.set(id, {
         status: "queued",
         position: uploadQueue.length + 1,
@@ -442,13 +501,23 @@ function uploadGate(req, res, next) {
         capacity: getAdaptiveUploadLimit(),
         updatedAt: Date.now()
     });
-    req.once("aborted", () => {
-        item.cancelled = true;
-        const index = uploadQueue.indexOf(item);
-        if (index >= 0) uploadQueue.splice(index, 1);
-        uploadQueueStates.delete(id);
-        refreshUploadQueuePositions();
+
+    req.once("aborted", () => cancelQueuedRequest(
+        "Browser cancelled or disconnected during upload."
+    ));
+    req.once("close", () => {
+        // IncomingMessage also emits close after a normal body. Only treat it
+        // as cancellation when the request body did not finish arriving.
+        if (!req.complete) cancelQueuedRequest(
+            "Browser connection closed before the upload body completed."
+        );
     });
+    res.once("close", () => {
+        if (!res.writableEnded) cancelQueuedRequest(
+            "Upload response connection closed before completion."
+        );
+    });
+
     uploadQueue.push(item);
     pumpUploadQueue();
 }
@@ -778,6 +847,32 @@ app.get("/upload/status/:uploadId", async (req, res) => {
         const uploadId = String(req.params.uploadId || "").trim();
         if (!/^[a-zA-Z0-9_-]{8,100}$/.test(uploadId)) {
             return res.status(400).json({ success: false, error: "Invalid upload ID." });
+        }
+
+        const queueState = uploadQueueStates.get(uploadId);
+        if (queueState?.status === "queued" || queueState?.status === "receiving" || queueState?.status === "uploading") {
+            return res.status(202)
+                .set("Cache-Control", "no-store")
+                .set("Retry-After", "4")
+                .json({
+                    success: false,
+                    pending: true,
+                    state: queueState.status === "queued" ? "queued" : "receiving",
+                    position: Number(queueState.position) || 0,
+                    activeUploads,
+                    capacity: getAdaptiveUploadLimit(),
+                    retryAfterSeconds: 4
+                });
+        }
+        if (queueState?.status === "cancelled") {
+            return res.status(409)
+                .set("Cache-Control", "no-store")
+                .json({
+                    success: false,
+                    pending: false,
+                    cancelled: true,
+                    error: queueState.error || "Upload was cancelled."
+                });
         }
 
         const knownState = uploadJobStates.get(uploadId);
