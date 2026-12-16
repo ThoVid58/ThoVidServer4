@@ -77,34 +77,42 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable("x-powered-by");
 
-// CORS runs before every route, authentication check, and body parser.
-// Explicitly allow the production GitHub Pages origin and the headers used by
-// ThoVid's Bearer-token API. OPTIONS is answered here for every endpoint.
+// CORS must run before every route, auth check and body parser so browser
+// preflights also receive CORS headers when an API route would reject a request.
+const THOVID_ALLOWED_ORIGINS = new Set([
+    "https://thovid58.github.io",
+    ...(process.env.THOVID_CORS_ORIGINS || "").split(",").map(value => value.trim()).filter(Boolean)
+]);
 app.use((req, res, next) => {
     const origin = req.headers.origin;
-    if (origin === "https://thovid58.github.io") {
-        res.setHeader("Access-Control-Allow-Origin", "https://thovid58.github.io");
+    if (origin && THOVID_ALLOWED_ORIGINS.has(origin)) {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Access-Control-Allow-Credentials", "true");
     }
-    res.setHeader("Vary", "Origin");
+    res.setHeader("Vary", "Origin, Access-Control-Request-Headers");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
-    res.setHeader(
-        "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id"
-    );
-    res.setHeader(
-        "Access-Control-Expose-Headers",
-        "Content-Length, Content-Range, Accept-Ranges, Content-Type"
-    );
+    const requestedHeaders = String(req.headers["access-control-request-headers"] || "");
+    const allowedHeaders = new Set([
+        "authorization", "content-type", "range", "accept",
+        "x-requested-with", "x-thovid-upload-id"
+    ]);
+    const requestedAllowed = requestedHeaders.split(",").map(value => value.trim().toLowerCase())
+        .filter(Boolean).every(value => allowedHeaders.has(value));
+    res.setHeader("Access-Control-Allow-Headers",
+        requestedHeaders && requestedAllowed
+            ? requestedHeaders
+            : "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id");
+    res.setHeader("Access-Control-Expose-Headers",
+        "Content-Length, Content-Range, Accept-Ranges, Content-Type");
     res.setHeader("Access-Control-Max-Age", "86400");
-
     if (req.headers["access-control-request-private-network"] === "true") {
         res.setHeader("Access-Control-Allow-Private-Network", "true");
     }
-
     if (req.method === "OPTIONS") {
+        if (origin && !THOVID_ALLOWED_ORIGINS.has(origin)) return res.sendStatus(403);
+        if (!requestedAllowed) return res.sendStatus(403);
         return res.status(204).end();
     }
-
     next();
 });
 
@@ -164,17 +172,30 @@ function probeVideoStreams(inputPath) {
         if (!ffmpegPath) {
             return reject(new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy."));
         }
-
         const child = spawn(ffmpegPath, ["-hide_banner", "-i", inputPath], {
             stdio: ["ignore", "ignore", "pipe"]
         });
         let output = "";
-
+        let settled = false;
+        const timeout = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            child.kill("SIGKILL");
+            reject(new Error("FFmpeg video inspection timed out after 2 minutes."));
+        }, 2 * 60 * 1000);
         child.stderr.on("data", chunk => {
             output = (output + chunk.toString()).slice(-16000);
         });
-        child.once("error", reject);
+        child.once("error", error => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            reject(error);
+        });
         child.once("close", () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
             const videoCodec = output.match(/\bVideo:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
             const audioCodec = output.match(/\bAudio:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
             const pixelFormat = output.match(/\b(yuv420p10le|yuvj420p|yuv422p|yuv444p|p010le|yuv420p)\b/i)?.[1]?.toLowerCase() || null;
@@ -244,21 +265,53 @@ function runFfmpeg(args, outputPath, mode) {
             stdio: ["ignore", "ignore", "pipe"]
         });
         let errorOutput = "";
-
+        let settled = false;
+        const startedAt = Date.now();
+        // Long enough for large Chromebook recordings on a small Render CPU,
+        // but finite so a wedged child cannot hold the upload slot forever.
+        const watchdog = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            console.error("FFMPEG WATCHDOG TIMEOUT:", {
+                mode, minutes: Math.round((Date.now() - startedAt) / 60000),
+                output: outputPath
+            });
+            child.kill("SIGKILL");
+            cleanup(outputPath);
+            reject(new Error(mode + " timed out after 90 minutes. The upload slot has been released; please retry."));
+        }, 90 * 60 * 1000);
+        const heartbeat = setInterval(() => {
+            if (!settled) console.log("FFMPEG STILL RUNNING:", {
+                mode, seconds: Math.round((Date.now() - startedAt) / 1000)
+            });
+        }, 60 * 1000);
+        const finish = () => {
+            clearTimeout(watchdog);
+            clearInterval(heartbeat);
+        };
         child.stderr.on("data", chunk => {
             errorOutput = (errorOutput + chunk.toString()).slice(-12000);
         });
         child.once("error", error => {
+            if (settled) return;
+            settled = true;
+            finish();
             cleanup(outputPath);
             reject(new Error("Could not start FFmpeg: " + error.message));
         });
         child.once("close", code => {
+            if (settled) return;
+            settled = true;
+            finish();
             if (code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
                 cleanup(outputPath);
                 return reject(new Error(
-                    mode + " failed. " + errorOutput.slice(-1500)
+                    mode + " failed (exit " + code + "). " + errorOutput.slice(-1500)
                 ));
             }
+            console.log("FFMPEG PROCESS EXITED:", {
+                mode, seconds: Math.round((Date.now() - startedAt) / 1000)
+            });
             resolve(outputPath);
         });
     });
@@ -445,8 +498,12 @@ function pumpUploadQueue() {
             pumpUploadQueue();
         };
         item.res.once("finish", item.req.releaseUploadGate);
-        item.res.once("close", item.req.releaseUploadGate);
-        item.req.once("aborted", item.req.releaseUploadGate);
+        // Do not release on response close: the client can cancel its wait
+        // after the body arrived while FFmpeg or Google Drive is still active.
+        // The upload route's finally block releases that slot when work ends.
+        item.req.once("aborted", () => {
+            if (!item.req.complete) item.req.releaseUploadGate();
+        });
         item.next();
     }
     refreshUploadQueuePositions();
@@ -487,9 +544,10 @@ function uploadGate(req, res, next) {
             updatedAt: Date.now()
         });
 
-        // If this request had already entered Multer, free its concurrency
-        // slot immediately. The release callback is idempotent.
-        if (item.started && req.releaseUploadGate) req.releaseUploadGate();
+        // A queued request can be removed immediately. An active request
+        // keeps its slot until the upload handler's finally block: the browser
+        // may disconnect while FFmpeg/Drive is still working, and releasing
+        // early would let another expensive conversion start concurrently.
         refreshUploadQueuePositions();
         pumpUploadQueue();
     };
