@@ -782,11 +782,15 @@ app.get("/upload/status/:uploadId", async (req, res) => {
 
         const knownState = uploadJobStates.get(uploadId);
         if (knownState?.status === "processing") {
-            return res.status(202).set("Cache-Control", "no-store").json({
-                success: false,
-                pending: true,
-                state: "processing"
-            });
+            return res.status(202)
+                .set("Cache-Control", "no-store")
+                .set("Retry-After", "4")
+                .json({
+                    success: false,
+                    pending: true,
+                    state: "processing",
+                    retryAfterSeconds: 4
+                });
         }
         if (knownState?.status === "completed" && knownState.result) {
             return res.set("Cache-Control", "no-store").json(knownState.result);
@@ -803,11 +807,15 @@ app.get("/upload/status/:uploadId", async (req, res) => {
         // began. Fall back to Drive once to recover a file completed before restart.
         const videoMeta = await findExistingUpload(uploadId);
         if (!videoMeta) {
-            return res.status(202).set("Cache-Control", "no-store").json({
-                success: false,
-                pending: true,
-                state: "not-found-yet"
-            });
+            return res.status(202)
+                .set("Cache-Control", "no-store")
+                .set("Retry-After", "4")
+                .json({
+                    success: false,
+                    pending: true,
+                    state: "not-found-yet",
+                    retryAfterSeconds: 4
+                });
         }
 
         const thumbnailMeta = await findExistingThumbnail(uploadId);
@@ -844,11 +852,15 @@ app.get("/upload/status/:uploadId", async (req, res) => {
         });
     } catch (error) {
         console.error("UPLOAD STATUS ERROR:", error.message);
-        return res.status(503).set("Cache-Control", "no-store").json({
-            success: false,
-            pending: true,
-            error: "Upload status is temporarily unavailable."
-        });
+        return res.status(503)
+            .set("Cache-Control", "no-store")
+            .set("Retry-After", "5")
+            .json({
+                success: false,
+                pending: true,
+                error: "Upload status is temporarily unavailable.",
+                retryAfterSeconds: 5
+            });
     }
 });
 
