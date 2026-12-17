@@ -15,8 +15,6 @@ const os = require("os");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
-// A single unexpected error must not take down every upload and live stream on
-// this instance (Render would answer 502 to everything while it restarts).
 process.on("unhandledRejection", reason => console.error("UNHANDLED REJECTION:", reason?.stack || reason));
 process.on("uncaughtException", error => console.error("UNCAUGHT EXCEPTION:", error?.stack || error));
 
@@ -1581,15 +1579,38 @@ const driveMetadataCache = new Map();
 const DRIVE_METADATA_TTL_MS = 5 * 60 * 1000;
 const MAX_METADATA_CACHE_ENTRIES = 200;
 
+// Drive occasionally answers 429/5xx or resets a connection, especially while the
+// server is also downloading live-recording chunks. Retry those briefly instead of
+// failing the viewer's playback.
+function isDriveRateLimit(error) {
+    return /rate limit|quota|too many requests|userRateLimitExceeded/i.test(String(error?.message || ""));
+}
+async function withDriveRetry(task, attempts = 3) {
+    let lastError;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+            return await task();
+        } catch (error) {
+            lastError = error;
+            const status = statusOf(error);
+            const transient = status === 429 || status >= 500 || !status ||
+                (status === 403 && isDriveRateLimit(error));
+            if (!transient || attempt === attempts) throw error;
+            await new Promise(resolve => setTimeout(resolve, 400 * attempt * attempt));
+        }
+    }
+    throw lastError;
+}
+
 async function getCachedDriveMetadata(d, fileId) {
     const now = Date.now();
     const cached = driveMetadataCache.get(fileId);
     if (cached && cached.expiresAt > now) return cached.data;
 
-    const result = await d.files.get({
+    const result = await withDriveRetry(() => d.files.get({
         fileId,
         fields: "id,name,mimeType,size,modifiedTime,capabilities(canDownload)"
-    });
+    }));
 
     const data = result.data;
     const size = Number(data.size || 0);
@@ -1693,17 +1714,30 @@ async function findVideoRecordByDriveId(fileId) {
     if (premiumVideoLookupInflight.has(key)) return premiumVideoLookupInflight.get(key);
 
     const lookup = (async () => {
-        const snap = await firebaseAdmin.database().ref("videos")
-            .orderByChild("driveFileId").equalTo(key).limitToFirst(1).get();
         let found = null;
-        snap.forEach(child => {
-            const video = child.val();
-            if (video && String(video.driveFileId || "") === key) {
-                found = { key: child.key, ...video };
-                return true;
+        try {
+            const snap = await firebaseAdmin.database().ref("videos")
+                .orderByChild("driveFileId").equalTo(key).limitToFirst(1).get();
+            snap.forEach(child => {
+                const video = child.val();
+                if (video && String(video.driveFileId || "") === key) {
+                    found = { key: child.key, ...video };
+                    return true;
+                }
+                return false;
+            });
+        } catch (queryError) {
+            // The indexed query was refused (for example by database rules). Fall back to
+            // the original full read so playback never breaks because of an optimisation.
+            console.warn("INDEXED VIDEO LOOKUP FAILED; using full read:", queryError.message);
+            const all = (await firebaseAdmin.database().ref("videos").get()).val() || {};
+            for (const [videoKey, video] of Object.entries(all)) {
+                if (video && String(video.driveFileId || "") === key) {
+                    found = { key: videoKey, ...video };
+                    break;
+                }
             }
-            return false;
-        });
+        }
         if (premiumVideoLookupCache.size >= 2000) {
             premiumVideoLookupCache.delete(premiumVideoLookupCache.keys().next().value);
         }
@@ -1806,13 +1840,13 @@ async function handleDriveStream(req, res, headOnly = false) {
 
         // One Google Drive media request per browser range. The stream is piped
         // directly; no temporary video file or whole-file buffering is used.
-        const result = await d.files.get(
+        const result = await withDriveRetry(() => d.files.get(
             { fileId, alt: "media" },
             {
                 responseType: "stream",
                 headers: { Range: `bytes=${start}-${end}` }
             }
-        );
+        ));
         upstream = result.data;
 
         if (req.aborted || res.destroyed) {
@@ -1835,20 +1869,67 @@ async function handleDriveStream(req, res, headOnly = false) {
         });
 
         if (!res.headersSent) {
+            const rateLimited = isDriveRateLimit(error) || status === 429;
             res.status(
+                rateLimited ? 503 :
                 status === 404 ? 404 :
                 status === 403 ? 403 :
                 status === 416 ? 416 : 502
-            ).send(
+            ).set(rateLimited ? { "Retry-After": "5" } : {}).send(
+                rateLimited ? "Google Drive is temporarily rate-limiting this server. Try again in a few seconds." :
                 status === 404 ? "Video not found in Google Drive." :
                 status === 403 ? "Google Drive denied access to this video." :
-                "Could not stream the requested video range from Google Drive."
+                "Could not stream the requested video range from Google Drive. (" +
+                    String(error.message || "unknown error").slice(0, 200) + ")"
             );
         } else {
             res.destroy();
         }
     }
 }
+
+// Diagnostic: open /debug/stream/<fileId> in a browser to see which step fails.
+// Returns only pass/fail and error text, never video data.
+app.get("/debug/stream/:fileId", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const fileId = String(req.params.fileId || "").trim();
+    const report = { fileId, server: req.get("host"), uptimeSeconds: Math.round(process.uptime()), steps: {} };
+    const step = async (name, task) => {
+        const started = Date.now();
+        try {
+            const detail = await task();
+            report.steps[name] = { ok: true, ms: Date.now() - started, ...(detail || {}) };
+        } catch (error) {
+            report.steps[name] = { ok: false, ms: Date.now() - started, status: statusOf(error) || null, error: String(error.message || error).slice(0, 300) };
+        }
+    };
+    if (!validFileId(fileId)) return res.status(400).json({ ...report, error: "Invalid file ID." });
+    await step("firebaseRecord", async () => {
+        const video = await findVideoRecordByDriveId(fileId);
+        return { found: !!video, premiumOnly: video?.premiumOnly === true, title: video ? String(video.title || "").slice(0, 80) : null };
+    });
+    let d = null;
+    await step("driveLogin", async () => { d = await getDrive(); });
+    if (d) {
+        await step("driveMetadata", async () => {
+            const meta = await withDriveRetry(() => d.files.get({ fileId, fields: "id,name,mimeType,size,trashed,capabilities(canDownload)" }));
+            return { name: meta.data.name, mimeType: meta.data.mimeType, size: meta.data.size, trashed: meta.data.trashed === true, canDownload: meta.data.capabilities?.canDownload };
+        });
+        await step("driveFirstBytes", async () => {
+            const result = await withDriveRetry(() => d.files.get({ fileId, alt: "media" }, { responseType: "stream", headers: { Range: "bytes=0-1023" } }));
+            let bytes = 0;
+            await new Promise((resolve, reject) => {
+                result.data.on("data", chunk => { bytes += chunk.length; });
+                result.data.on("end", resolve);
+                result.data.on("error", reject);
+            });
+            return { bytesRead: bytes };
+        });
+    }
+    report.memoryMB = Math.round(process.memoryUsage().rss / 1048576);
+    report.activeLiveRenders = activeLiveRenders;
+    res.json(report);
+});
 
 app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
 app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
