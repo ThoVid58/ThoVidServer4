@@ -77,12 +77,53 @@ let authPromise = null;
 let activeUploads = 0;
 
 // Only one libx264 encode at a time (memory). Remux/copy/Drive work may overlap.
-let encodeChain = Promise.resolve();
-function withEncodeLock(task) {
-    const run = encodeChain.then(() => task());
-    encodeChain = run.then(() => {}, () => {});
-    return run;
+// Uploads (priority 1) always go before live-recording renders (priority 0).
+const encodeWaiters = [];
+let encodeBusy = false;
+let encodeSeq = 0;
+function withEncodeLock(task, priority = 1) {
+    return new Promise((resolve, reject) => {
+        encodeWaiters.push({ task, priority, resolve, reject, seq: encodeSeq++ });
+        pumpEncodeLock();
+    });
 }
+function pumpEncodeLock() {
+    if (encodeBusy || !encodeWaiters.length) return;
+    encodeWaiters.sort((a, b) => (b.priority - a.priority) || (a.seq - b.seq));
+    const next = encodeWaiters.shift();
+    encodeBusy = true;
+    Promise.resolve().then(() => next.task()).then(next.resolve, next.reject).finally(() => {
+        encodeBusy = false;
+        pumpEncodeLock();
+    });
+}
+
+// Finished live recordings render in their OWN lane (one at a time) and only
+// start when no upload is receiving, queued or running, so a creator's upload
+// is never stuck behind old recordings.
+const liveRenderWaiters = [];
+let activeLiveRenders = 0;
+function acquireLiveRenderSlot(id) {
+    return new Promise(resolve => {
+        liveRenderWaiters.push({ id, resolve, queuedAt: Date.now() });
+        pumpLiveRenders();
+    });
+}
+function pumpLiveRenders() {
+    while (liveRenderWaiters.length && activeLiveRenders < 1 &&
+           activeUploads === 0 && uploadQueue.length === 0 && countPendingUploads() === 0) {
+        const waiter = liveRenderWaiters.shift();
+        activeLiveRenders++;
+        let released = false;
+        waiter.resolve(() => {
+            if (released) return;
+            released = true;
+            activeLiveRenders = Math.max(0, activeLiveRenders - 1);
+            pumpLiveRenders();
+        });
+    }
+}
+setInterval(() => pumpLiveRenders(), 5000).unref();
 
 // Recent upload state is kept in memory so status polling never touches Drive
 // while a job is known.
@@ -357,7 +398,7 @@ function runFfmpeg(args, outputPath, mode) {
     });
 }
 
-async function convertVideoToMp4(inputPath) {
+async function convertVideoToMp4(inputPath, priority = 1) {
     const processingStartedAt = Date.now();
     const inputBytes = fs.existsSync(inputPath) ? fs.statSync(inputPath).size : 0;
     console.log("VIDEO PROCESSING START:", { file:path.basename(inputPath), bytes:inputBytes });
@@ -431,7 +472,7 @@ async function convertVideoToMp4(inputPath) {
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
     // Only one libx264 encode at a time: it is the memory-hungry step.
-    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode"));
+    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode"), priority);
     console.log("VIDEO PROCESSING COMPLETE:", {
         mode:"compatibility-transcode",
         seconds:Math.round((Date.now()-processingStartedAt)/1000),
@@ -906,6 +947,8 @@ app.get("/health", (req, res) => {
         receivingUploads,
         maxPendingUploads: MAX_PENDING_UPLOADS,
         liveRecordingWorkers: [...liveRecordingWorkers],
+        liveRendersWaiting: liveRenderWaiters.length,
+        activeLiveRenders,
         processingUploads: [...uploadJobStates]
             .filter(([, s]) => s.status === "converting" || s.status === "saving")
             .map(([id]) => id),
@@ -1210,6 +1253,7 @@ async function runUploadJob(job) {
         cleanup(paths.converted);
         cleanup(paths.thumbnail);
         if (release) release();
+        pumpLiveRenders();
     }
 }
 
@@ -3176,7 +3220,7 @@ async function processLiveRecording(streamId) {
     let convertedPath = null;
     try {
         // Wait in the same FIFO pool as uploads instead of polling every 15 s.
-        releaseSlot = await acquireProcessingSlot("live-" + streamId);
+        releaseSlot = await acquireLiveRenderSlot("live-" + streamId);
         const ref = liveRecordingRef(streamId);
         const snap = await ref.get();
         const job = snap.val();
@@ -3279,7 +3323,7 @@ async function processLiveRecording(streamId) {
                 throw new Error("The assembled recording is empty or incomplete.");
             }
 
-            convertedPath = await convertVideoToMp4(assembledPath);
+            convertedPath = await convertVideoToMp4(assembledPath, 0);
             if (path.extname(convertedPath).toLowerCase() !== ".mp4" ||
                 !fs.existsSync(convertedPath) || fs.statSync(convertedPath).size < 1024) {
                 throw new Error("The completed MP4 did not pass file verification.");
@@ -3519,7 +3563,7 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
         }
         // Returning to the recording status page retries a previously interrupted
         // render. A completed MP4 only triggers any pending BIN cleanup.
-        if (["failed","complete"].includes(job.status)) void processLiveRecording(streamId);
+        if (job.status === "complete" || (job.status === "failed" && Number(job.retryCount || 0) < 8)) void processLiveRecording(streamId);
         res.set("Cache-Control","no-store").json({
             success:true,status:job.status,
             chunkCount:Object.keys(job.chunks || {}).length,
@@ -4127,7 +4171,10 @@ server.listen(PORT, "0.0.0.0", () => {
                 for (const [id, job] of Object.entries(jobs)) {
                     if (!job) continue;
                     const hasChunks = Object.keys(job.chunks || {}).length > 0;
+                    // Give up on recordings that already failed 5 times so old broken ones
+                    // are not re-downloaded and re-encoded after every restart.
                     const readyToRetry = Number(job.chunkCount || 0) > 0 && hasChunks &&
+                        Number(job.retryCount || 0) < 5 &&
                         ["finalizing","processing","failed"].includes(job.status);
                     const needsBinCleanup = job.status === "complete" &&
                         (job.cleanupPending === true || hasChunks);
