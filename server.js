@@ -2039,16 +2039,50 @@ app.get("/premium/config", (req, res) => {
     });
 });
 
+const PREMIUM_ENTITLEMENT_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+async function normalizePremiumEntitlement(uid, original, now = Date.now()) {
+    if (!original || typeof original !== "object") return null;
+    const entitlementRef = firebaseAdmin.database().ref("premiumEntitlements/" + uid);
+    let record = { ...original };
+    let changed = false;
+    if (record.active === true) {
+        const expiry = Number(record.expiresAt || 0);
+        if (!Number.isFinite(expiry) || expiry <= 0 || expiry <= now) {
+            const expiredAt = expiry > 0 ? expiry : now;
+            record = { ...record, active: false, status: "EXPIRED", expiredAt, cleanupAt: expiredAt + PREMIUM_ENTITLEMENT_RETENTION_MS, updatedAt: now };
+            changed = true;
+        }
+    }
+    if (record.status === "REVOKED") {
+        const revokedAt = Number(record.revokedAt || record.updatedAt || now);
+        record.active = false;
+        if (!Number(record.cleanupAt)) record.cleanupAt = revokedAt + PREMIUM_ENTITLEMENT_RETENTION_MS;
+        changed = true;
+    } else if (record.status === "EXPIRED") {
+        const expiredAt = Number(record.expiredAt || record.expiresAt || now);
+        record.active = false;
+        if (!Number(record.cleanupAt)) record.cleanupAt = expiredAt + PREMIUM_ENTITLEMENT_RETENTION_MS;
+        changed = true;
+    }
+    if ((record.status === "EXPIRED" || record.status === "REVOKED") && Number(record.cleanupAt || 0) <= now) {
+        await entitlementRef.remove();
+        return null;
+    }
+    if (changed) await entitlementRef.set(record);
+    return record;
+}
+async function cleanupPremiumEntitlements() {
+    if (!firebaseAdminReady) return;
+    const snap = await firebaseAdmin.database().ref("premiumEntitlements").get();
+    for (const [uid, record] of Object.entries(snap.val() || {})) await normalizePremiumEntitlement(uid, record);
+}
+
 app.get("/premium/status", async (req, res) => {
     try {
         const user = await getBearerUser(req);
         const ref = firebaseAdmin.database().ref(`premiumEntitlements/${user.uid}`);
-        let record = (await ref.get()).val() || { active: false, status: "INACTIVE" };
-        const expiresAt = Number(record.expiresAt || 0);
-        if (record.active === true && (!expiresAt || expiresAt <= Date.now())) {
-            record = { ...record, active: false, status: "EXPIRED", expiredAt: expiresAt || Date.now(), updatedAt: Date.now() };
-            await ref.set(record);
-        }
+        const original = (await ref.get()).val();
+        let record = await normalizePremiumEntitlement(user.uid, original) || { active: false, status: "INACTIVE" };
         const active = record.active === true && Number(record.expiresAt || 0) > Date.now();
         res.set("Cache-Control", "no-store").json({
             success: true,
