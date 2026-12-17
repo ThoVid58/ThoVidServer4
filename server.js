@@ -2148,9 +2148,11 @@ app.post("/premium/admin-remove", async (req, res) => {
         const record = {
             ...existing,
             active:false,
-            status:"CANCELLED",
-            cancelledAt:now,
-            cancelledBy:admin.uid,
+            status:"REVOKED",
+            revokedAt:now,
+            revokedBy:admin.uid,
+            cleanupAt:now + PREMIUM_ENTITLEMENT_RETENTION_MS,
+            revokedReason:"admin-revoked",
             updatedAt:now
         };
         await entitlementRef.set(record);
@@ -2297,11 +2299,8 @@ app.get("/premium/admin-list", async (req, res) => {
         const users = usersSnap.val() || {}, channels = channelsSnap.val() || {}, entries = [];
         for (const [uid, original] of Object.entries(entitlementsSnap.val() || {})) {
             if (!original) continue;
-            let record = original;
-            if (record.active === true && Number(record.expiresAt || 0) <= Date.now()) {
-                record = { ...record, active: false, status: "EXPIRED", expiredAt: Number(record.expiresAt || Date.now()), updatedAt: Date.now() };
-                await db.ref(`premiumEntitlements/${uid}`).set(record);
-            }
+            const record = await normalizePremiumEntitlement(uid, original);
+            if (!record) continue;
             const channel = Object.entries(channels).find(([, value]) => value?.ownerId === uid);
             entries.push({
                 uid, email: String(users[uid]?.email || ""),
@@ -2309,7 +2308,8 @@ app.get("/premium/admin-list", async (req, res) => {
                 active: record.active === true && Number(record.expiresAt || 0) > Date.now(),
                 status: String(record.status || "UNKNOWN"), source: String(record.source || ""),
                 plan: String(record.plan || ""), startedAt: Number(record.startedAt || 0),
-                expiresAt: Number(record.expiresAt || 0)
+                expiresAt: Number(record.expiresAt || 0),
+                cleanupAt: Number(record.cleanupAt || 0)
             });
         }
         entries.sort((a, b) => Number(b.active) - Number(a.active) || b.expiresAt - a.expiresAt);
@@ -2320,6 +2320,15 @@ app.get("/premium/admin-list", async (req, res) => {
             .json({ success: false, error: error.message || "Could not load Premium list." });
     }
 });
+
+const premiumEntitlementCleanupTimer = setInterval(() => {
+    cleanupPremiumEntitlements().catch(error => console.warn("Premium entitlement cleanup:", error.message));
+}, 60 * 60 * 1000);
+premiumEntitlementCleanupTimer.unref?.();
+setTimeout(() => {
+    cleanupPremiumEntitlements().catch(error => console.warn("Initial Premium entitlement cleanup:", error.message));
+}, 15000).unref?.();
+
 // ------------------ END THOVID PREMIUM / MANUAL 30-DAY GRANTS ------------------
 
 
