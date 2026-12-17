@@ -1,4 +1,3 @@
-
 const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
@@ -15,6 +14,11 @@ const http = require("http");
 const os = require("os");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
+
+// A single unexpected error must not take down every upload and live stream on
+// this instance (Render would answer 502 to everything while it restarts).
+process.on("unhandledRejection", reason => console.error("UNHANDLED REJECTION:", reason?.stack || reason));
+process.on("uncaughtException", error => console.error("UNCAUGHT EXCEPTION:", error?.stack || error));
 
 const app = express();
 const PORT = Number.parseInt(process.env.PORT, 10) || 3000;
@@ -45,12 +49,26 @@ const SCOPES = [
 ];
 
 const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
-// Requests are queued FIFO; active concurrency adapts to available container memory.
-// This Render instance has a 512 MiB memory limit. One conversion at a time
-// prevents concurrent FFmpeg jobs from exhausting memory and restarting the service.
-const MAX_CONCURRENT_UPLOADS = 1;
-const uploadQueue = [];
-const uploadQueueStates = new Map();
+
+// ---------------------------------------------------------------------------
+// Upload pipeline v2
+//  1. The browser calls GET /upload/capacity first (tiny request). A busy or
+//     sleeping server is skipped BEFORE any video bytes are sent.
+//  2. POST /upload streams the file to disk. The moment the bytes are safely
+//     on disk the server answers 202. No HTTP request is ever held open while
+//     a job waits in the queue, converts or uploads to Drive, so Render's
+//     proxy can no longer answer 502 while the job is still alive.
+//  3. Work runs in the background. The browser polls GET /upload/status/:id.
+// Heavy work (uploads AND finished live recordings) shares one slot pool.
+// ---------------------------------------------------------------------------
+const SERVER_STARTED_AT = Date.now();
+const MAX_CONCURRENT_UPLOADS = Math.max(1, Number.parseInt(process.env.THOVID_UPLOAD_CONCURRENCY, 10) || 2);
+const MAX_PENDING_UPLOADS = Math.max(1, Number.parseInt(process.env.THOVID_MAX_PENDING_UPLOADS, 10) || 4);
+const MAX_CONCURRENT_RECEIVES = 2;
+const DRIVE_UPLOAD_TIMEOUT_MS = 90 * 60 * 1000;
+const PENDING_UPLOAD_STATES = new Set(["receiving", "queued", "converting", "saving"]);
+const uploadQueue = [];              // waiters for a processing slot: { id, resolve, queuedAt }
+let receivingUploads = 0;
 
 const pipelineAsync = promisify(pipeline);
 
@@ -58,22 +76,46 @@ let drive = null;
 let authPromise = null;
 let activeUploads = 0;
 
-// Keep recent upload state in memory. The browser polls this endpoint after a
-// proxy/network interruption; while an upload is running, do not issue repeated
-// Google Drive list queries every few seconds.
+// Only one libx264 encode at a time (memory). Remux/copy/Drive work may overlap.
+let encodeChain = Promise.resolve();
+function withEncodeLock(task) {
+    const run = encodeChain.then(() => task());
+    encodeChain = run.then(() => {}, () => {});
+    return run;
+}
+
+// Recent upload state is kept in memory so status polling never touches Drive
+// while a job is known.
 const uploadJobStates = new Map();
 const MAX_UPLOAD_JOB_STATES = 500;
-function rememberUploadState(uploadId, state) {
+function rememberUploadState(uploadId, patch) {
     if (!uploadId) return;
+    const previous = uploadJobStates.get(uploadId) || {};
     uploadJobStates.delete(uploadId);
-    uploadJobStates.set(uploadId, { ...state, updatedAt: Date.now() });
+    uploadJobStates.set(uploadId, { ...previous, ...patch, updatedAt: Date.now() });
     while (uploadJobStates.size > MAX_UPLOAD_JOB_STATES) {
         const oldestId = uploadJobStates.keys().next().value;
         uploadJobStates.delete(oldestId);
     }
 }
+function countPendingUploads() {
+    let count = 0;
+    for (const state of uploadJobStates.values()) {
+        if (PENDING_UPLOAD_STATES.has(state.status)) count++;
+    }
+    return count;
+}
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// Wipe leftover temp files from crashed runs at startup.
+try {
+    for (const name of fs.readdirSync(UPLOAD_DIR)) {
+        try { fs.rmSync(path.join(UPLOAD_DIR, name), { force: true, recursive: true }); } catch {}
+    }
+    console.log("Cleared leftover temp files from upload directory.");
+} catch (error) {
+    console.warn("Could not clean upload directory:", error.message);
+}
 
 app.disable("x-powered-by");
 
@@ -298,9 +340,14 @@ function runFfmpeg(args, outputPath, mode) {
             finish();
             if (code !== 0 || !fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
                 cleanup(outputPath);
-                return reject(new Error(
+                const failure = new Error(
                     mode + " failed (exit " + code + "). " + errorOutput.slice(-1500)
-                ));
+                );
+                // A positive exit code means FFmpeg rejected this file's content, so
+                // sending it to another server would fail the same way. A null code
+                // (killed, usually out of memory) is worth retrying elsewhere.
+                failure.nonRetryable = Number.isInteger(code) && code > 0 && code < 128;
+                return reject(failure);
             }
             console.log("FFMPEG PROCESS EXITED:", {
                 mode, seconds: Math.round((Date.now() - startedAt) / 1000)
@@ -325,7 +372,9 @@ async function convertVideoToMp4(inputPath) {
     // a forced 1280px transcode was needlessly making large uploads take ages
     // and reducing their resolution/quality.
     if (!streams.videoCodec) {
-        throw new Error("The uploaded file does not contain a readable video stream. Please choose a video file.");
+        const noVideo = new Error("The uploaded file does not contain a readable video stream. Please choose a video file.");
+        noVideo.nonRetryable = true;
+        throw noVideo;
     }
     const h264Video = streams.videoCodec === "h264" &&
         streams.pixelFormat === "yuv420p" &&
@@ -381,7 +430,8 @@ async function convertVideoToMp4(inputPath) {
         ...(hasAudio ? ["-c:a", "aac", "-b:a", "160k"] : ["-an"]),
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
-    await runFfmpeg(args, outputPath, "high-quality compatibility transcode");
+    // Only one libx264 encode at a time: it is the memory-hungry step.
+    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode"));
     console.log("VIDEO PROCESSING COMPLETE:", {
         mode:"compatibility-transcode",
         seconds:Math.round((Date.now()-processingStartedAt)/1000),
@@ -423,154 +473,123 @@ function getUploadMemoryRatio() {
 }
 
 function getAdaptiveUploadLimit() {
-    const memoryRatio = getUploadMemoryRatio();
-    // Never start another expensive upload while the container is under pressure.
-    if (memoryRatio >= 0.62) return 1;
+    // Never start another expensive job while the container is under memory pressure.
+    if (getUploadMemoryRatio() >= 0.62) return 1;
     return MAX_CONCURRENT_UPLOADS;
 }
 
-function refreshUploadQueuePositions() {
-    // Purge dead queued requests before publishing positions. A cancelled
-    // browser request must not remain as a ghost entry in the FIFO queue.
-    for (let index = uploadQueue.length - 1; index >= 0; index--) {
-        const item = uploadQueue[index];
-        if (!item.cancelled && !item.req.aborted && !item.res.destroyed) continue;
-        uploadQueue.splice(index, 1);
-        item.cancelled = true;
-        uploadQueueStates.set(item.id, {
-            status: "cancelled",
-            position: 0,
-            activeUploads,
-            capacity: getAdaptiveUploadLimit(),
-            error: "Upload was cancelled before it started.",
-            updatedAt: Date.now()
-        });
+function freeDiskBytes() {
+    try {
+        const stats = fs.statfsSync(UPLOAD_DIR);
+        return Number(stats.bavail) * Number(stats.bsize);
+    } catch {
+        return null; // Not supported on this Node version / platform: skip the check.
     }
+}
 
-    uploadQueue.forEach((item, index) => {
-        uploadQueueStates.set(item.id, {
-            status: "queued",
-            position: index + 1,
-            activeUploads,
-            capacity: getAdaptiveUploadLimit(),
-            updatedAt: Date.now()
-        });
+// FIFO slot pool shared by uploads and live-recording renders. Every
+// acquire() is paired with the returned release() in a finally block, so a
+// failed job can never leak a slot.
+function acquireProcessingSlot(id) {
+    return new Promise(resolve => {
+        uploadQueue.push({ id, resolve, queuedAt: Date.now() });
+        pumpUploadQueue();
     });
 }
 
 function pumpUploadQueue() {
     while (uploadQueue.length && activeUploads < getAdaptiveUploadLimit()) {
-        const item = uploadQueue.shift();
-        if (item.cancelled || item.res.destroyed || item.req.aborted) {
-            item.cancelled = true;
-            uploadQueueStates.set(item.id, {
-                status: "cancelled",
-                position: 0,
-                activeUploads,
-                capacity: getAdaptiveUploadLimit(),
-                error: "Upload was cancelled before it started.",
-                updatedAt: Date.now()
-            });
-            continue;
-        }
-        item.started = true;
+        const waiter = uploadQueue.shift();
         activeUploads++;
-        item.req.thovidUploadStartedAt = Date.now();
-        item.req.thovidQueueWaitMs = Date.now() - item.queuedAt;
-        uploadQueueStates.set(item.id, {
-            status: "receiving",
-            position: 0,
-            activeUploads,
-            capacity: getAdaptiveUploadLimit(),
-            updatedAt: Date.now()
-        });
-        item.req.releaseUploadGate = () => {
-            if (item.released) return;
-            item.released = true;
+        let released = false;
+        waiter.resolve(() => {
+            if (released) return;
+            released = true;
             activeUploads = Math.max(0, activeUploads - 1);
             pumpUploadQueue();
-        };
-        item.res.once("finish", item.req.releaseUploadGate);
-        // Do not release on response close: the client can cancel its wait
-        // after the body arrived while FFmpeg or Google Drive is still active.
-        // The upload route's finally block releases that slot when work ends.
-        item.req.once("aborted", () => {
-            if (!item.req.complete) item.req.releaseUploadGate();
         });
-        item.next();
     }
-    refreshUploadQueuePositions();
 }
 
-function uploadGate(req, res, next) {
-    const id = String(req.headers["x-thovid-upload-id"] || crypto.randomUUID()).slice(0, 120);
-    req.thovidUploadQueueId = id;
-    const item = {
-        id, req, res, next,
-        queuedAt: Date.now(),
-        cancelled: false,
-        released: false,
-        started: false
-    };
+function uploadQueuePosition(id) {
+    const index = uploadQueue.findIndex(waiter => waiter.id === id);
+    return index < 0 ? 0 : index + 1;
+}
 
-    // Keep queue-status memory bounded on long-running instances.
-    if (uploadQueueStates.size > 1000) {
-        const cutoff = Date.now() - 60 * 60 * 1000;
-        for (const [oldId, oldState] of uploadQueueStates) {
-            if (oldState.updatedAt < cutoff || uploadQueueStates.size > 900) uploadQueueStates.delete(oldId);
-            if (uploadQueueStates.size <= 900) break;
-        }
-    }
-
-    const cancelQueuedRequest = reason => {
-        if (item.cancelled) return;
-        item.cancelled = true;
-        const index = uploadQueue.indexOf(item);
-        if (index >= 0) uploadQueue.splice(index, 1);
-
-        uploadQueueStates.set(id, {
-            status: "cancelled",
-            position: 0,
-            activeUploads,
-            capacity: getAdaptiveUploadLimit(),
-            error: reason || "Upload was cancelled.",
-            updatedAt: Date.now()
-        });
-
-        // A queued request can be removed immediately. An active request
-        // keeps its slot until the upload handler's finally block: the browser
-        // may disconnect while FFmpeg/Drive is still working, and releasing
-        // early would let another expensive conversion start concurrently.
-        refreshUploadQueuePositions();
-        pumpUploadQueue();
-    };
-
-    uploadQueueStates.set(id, {
-        status: "queued",
-        position: uploadQueue.length + 1,
+function pendingUploadPayload(id, state) {
+    return {
+        success: false,
+        pending: true,
+        state: state.status,
+        position: state.status === "queued" ? uploadQueuePosition(id) : 0,
         activeUploads,
         capacity: getAdaptiveUploadLimit(),
-        updatedAt: Date.now()
-    });
+        retryAfterSeconds: 3
+    };
+}
 
-    req.once("aborted", () => cancelQueuedRequest(
-        "Browser cancelled or disconnected during upload."
-    ));
+function requestBaseUrl(req) {
+    const protocol = String(req.headers["x-forwarded-proto"] || req.protocol || "https")
+        .split(",")[0].trim();
+    return `${protocol}://${req.get("host")}`;
+}
+
+// Runs before multer so the server never reads a body it cannot accept, and
+// a re-send of an upload the server already holds is answered immediately.
+function beginUploadReceive(req, res, next) {
+    const id = safeUploadId(req.headers["x-thovid-upload-id"]);
+    req.thovidUploadId = id;
+
+    const existing = uploadJobStates.get(id);
+    if (existing && (PENDING_UPLOAD_STATES.has(existing.status) || existing.status === "completed")) {
+        res.set("Cache-Control", "no-store");
+        if (existing.status === "completed" && existing.result) return res.json(existing.result);
+        return res.status(202).json({ ...pendingUploadPayload(id, existing), success: true, accepted: true });
+    }
+
+    const declared = Number(req.headers["content-length"]) || 0;
+    if (declared > MAX_UPLOAD_BYTES + 64 * 1024 * 1024) {
+        res.set("Connection", "close");
+        return res.status(413).json({
+            success: false, retryable: false,
+            error: "Upload is too large. The maximum video size is 1 GB per file."
+        });
+    }
+
+    const free = freeDiskBytes();
+    const diskShort = free !== null && declared > 0 && free < declared * 2.2 + 200 * 1024 * 1024;
+    if (diskShort || receivingUploads >= MAX_CONCURRENT_RECEIVES || countPendingUploads() >= MAX_PENDING_UPLOADS) {
+        res.set({ "Retry-After": "15", "Connection": "close" });
+        return res.status(503).json({
+            success: false, busy: true, retryable: true, retryAfterSeconds: 15,
+            error: "This upload server is busy right now."
+        });
+    }
+
+    receivingUploads++;
+    let receiving = true;
+    req.finishReceive = () => {
+        if (!receiving) return;
+        receiving = false;
+        receivingUploads = Math.max(0, receivingUploads - 1);
+    };
+    rememberUploadState(id, { status: "receiving", receivingStartedAt: Date.now(), result: null, error: null });
+
+    // Browser left before the whole file arrived: free the receive slot and
+    // record a retryable failure so the client does not wait for nothing.
     req.once("close", () => {
-        // IncomingMessage also emits close after a normal body. Only treat it
-        // as cancellation when the request body did not finish arriving.
-        if (!req.complete) cancelQueuedRequest(
-            "Browser connection closed before the upload body completed."
-        );
+        if (req.complete) return;
+        req.finishReceive();
+        const state = uploadJobStates.get(id);
+        if (state?.status === "receiving") {
+            rememberUploadState(id, {
+                status: "failed",
+                error: "The connection closed before the whole video arrived.",
+                retryable: true
+            });
+        }
     });
-    res.once("close", () => {
-        if (!res.writableEnded) cancelQueuedRequest(
-            "Upload response connection closed before completion."
-        );
-    });
-
-    uploadQueue.push(item);
-    pumpUploadQueue();
+    next();
 }
 
 async function getAuth() {
@@ -876,194 +895,145 @@ app.get("/health", (req, res) => {
     res.set("Cache-Control", "no-store");
 
     res.json({
-            ok: true,
+        ok: true,
         service: "ThoVid Google Drive Server",
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
         queuedUploads: uploadQueue.length,
         queueIds: uploadQueue.map(item => item.id),
-        queueStatesTracked: uploadQueueStates.size,
+        pendingUploads: countPendingUploads(),
+        receivingUploads,
+        maxPendingUploads: MAX_PENDING_UPLOADS,
+        liveRecordingWorkers: [...liveRecordingWorkers],
+        processingUploads: [...uploadJobStates]
+            .filter(([, s]) => s.status === "converting" || s.status === "saving")
+            .map(([id]) => id),
         playbackQuality: "mp4-h264-aac",
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
+        uploadPipeline: "v2-accept-then-process",
         liveStreamingEnabled: firebaseAdminReady,
         googleDriveConfigured: !!(process.env.GOOGLE_OAUTH_CLIENT_JSON && process.env.GOOGLE_OAUTH_TOKEN_JSON) || (fs.existsSync(CREDENTIALS_PATH) && fs.existsSync(TOKEN_PATH)),
         cors: "enabled"
     });
 });
 
+// Tiny pre-flight used by the browser BEFORE it sends any video bytes. It also
+// wakes a sleeping Render instance. Nothing is reserved; POST /upload re-checks.
+app.get("/upload/capacity", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const uploadId = String(req.query.uploadId || "").trim();
+    const size = Math.max(0, Number(req.query.size) || 0);
+    const known = /^[a-zA-Z0-9_-]{8,100}$/.test(uploadId) ? uploadJobStates.get(uploadId) : null;
 
-// Recovery endpoint: confirms an upload when Render's proxy returns a 502
-// after the video has already reached Google Drive.
+    // This server already holds this upload: tell the browser to just wait for
+    // it instead of sending the video again.
+    if (known && (PENDING_UPLOAD_STATES.has(known.status) || known.status === "completed")) {
+        return res.json({ success: true, accepting: false, resume: true, state: known.status, pending: countPendingUploads() });
+    }
+
+    const pending = countPendingUploads();
+    const free = freeDiskBytes();
+    let accepting = true;
+    let reason = null;
+    if (size > MAX_UPLOAD_BYTES + 64 * 1024 * 1024) { accepting = false; reason = "too-large"; }
+    else if (pending >= MAX_PENDING_UPLOADS || receivingUploads >= MAX_CONCURRENT_RECEIVES) { accepting = false; reason = "busy"; }
+    else if (free !== null && size > 0 && free < size * 2.2 + 200 * 1024 * 1024) { accepting = false; reason = "disk"; }
+
+    res.json({
+        success: true,
+        accepting,
+        reason,
+        pending,
+        maxPending: MAX_PENDING_UPLOADS,
+        activeUploads,
+        queued: uploadQueue.length,
+        retryAfterSeconds: accepting ? 0 : 15
+    });
+});
+
+// Status polling. Answers from memory; Drive is consulted only for an upload
+// this process has never heard of (for example after a restart), and at most
+// once every 8 seconds per upload ID.
+const driveRecoveryChecks = new Map();
 app.get("/upload/status/:uploadId", async (req, res) => {
+    res.set("Cache-Control", "no-store");
     try {
         const uploadId = String(req.params.uploadId || "").trim();
         if (!/^[a-zA-Z0-9_-]{8,100}$/.test(uploadId)) {
-            return res.status(400).json({ success: false, error: "Invalid upload ID." });
+            return res.status(400).json({ success: false, pending: false, error: "Invalid upload ID." });
         }
 
-        let queueState = uploadQueueStates.get(uploadId);
-        if (queueState?.status === "queued") {
-            const queueIndex = uploadQueue.findIndex(item =>
-                item.id === uploadId &&
-                !item.cancelled &&
-                !item.req.aborted &&
-                !item.res.destroyed
-            );
-            if (queueIndex < 0) {
-                uploadQueueStates.delete(uploadId);
-                queueState = null;
-            } else {
-                queueState = { ...queueState, position: queueIndex + 1, updatedAt: Date.now() };
-                uploadQueueStates.set(uploadId, queueState);
+        const state = uploadJobStates.get(uploadId);
+        if (state) {
+            if (PENDING_UPLOAD_STATES.has(state.status)) {
+                return res.status(202).set("Retry-After", "3").json(pendingUploadPayload(uploadId, state));
             }
-        }
-        if (queueState?.status === "queued" || queueState?.status === "receiving" || queueState?.status === "uploading") {
-            return res.status(202)
-                .set("Cache-Control", "no-store")
-                .set("Retry-After", "4")
-                .json({
-                    success: false,
-                    pending: true,
-                    state: queueState.status === "queued" ? "queued" : "receiving",
-                    position: Number(queueState.position) || 0,
-                    activeUploads,
-                    capacity: getAdaptiveUploadLimit(),
-                    retryAfterSeconds: 4
-                });
-        }
-        if (queueState?.status === "cancelled") {
-            return res.status(409)
-                .set("Cache-Control", "no-store")
-                .json({
+            if (state.status === "completed" && state.result) return res.json(state.result);
+            if (state.status === "failed") {
+                return res.status(500).json({
                     success: false,
                     pending: false,
-                    cancelled: true,
-                    error: queueState.error || "Upload was cancelled."
+                    retryable: state.retryable !== false,
+                    error: state.error || "The upload failed on this server."
                 });
+            }
         }
 
-        const knownState = uploadJobStates.get(uploadId);
-        if (knownState?.status === "processing") {
-            return res.status(202)
-                .set("Cache-Control", "no-store")
-                .set("Retry-After", "4")
-                .json({
-                    success: false,
-                    pending: true,
-                    state: "processing",
-                    retryAfterSeconds: 4
-                });
-        }
-        if (knownState?.status === "completed" && knownState.result) {
-            return res.set("Cache-Control", "no-store").json(knownState.result);
-        }
-        if (knownState?.status === "failed") {
-            return res.status(500).set("Cache-Control", "no-store").json({
-                success: false,
-                pending: false,
-                error: knownState.error || "The upload failed on this server."
-            });
+        const lastCheck = driveRecoveryChecks.get(uploadId);
+        if (lastCheck && Date.now() - lastCheck.at < 8000) {
+            return res.status(lastCheck.status).json(lastCheck.body);
         }
 
-        // No local state usually means this process restarted after the upload
-        // began. Fall back to Drive once to recover a file completed before restart.
         const videoMeta = await findExistingUpload(uploadId);
         if (!videoMeta) {
-            return res.status(202)
-                .set("Cache-Control", "no-store")
-                .set("Retry-After", "4")
-                .json({
-                    success: false,
-                    pending: true,
-                    state: "not-found-yet",
-                    retryAfterSeconds: 4
-                });
+            const body = {
+                success: false, pending: false, state: "unknown", retryable: true,
+                error: "This server has no record of that upload (it may have restarted)."
+            };
+            driveRecoveryChecks.set(uploadId, { at: Date.now(), status: 404, body });
+            return res.status(404).json(body);
         }
 
         const thumbnailMeta = await findExistingThumbnail(uploadId);
         await makePublic(videoMeta.id);
         if (thumbnailMeta?.id) await makePublic(thumbnailMeta.id);
-        const protocol = String(req.headers["x-forwarded-proto"] || req.protocol)
-            .split(",")[0].trim();
-        const baseUrl = `${protocol}://${req.get("host")}`;
-        const fileId = videoMeta.id;
-        const thumbnailFileId = thumbnailMeta?.id || null;
-
-        return res.set("Cache-Control", "no-store").json({
-            success: true,
+        const result = buildUploadResult({
             uploadId,
-            fileId,
-            name: videoMeta.name || "video.mp4",
-            mimeType: "video/mp4",
-            format: "mp4",
-            videoWidth: 0,
-            videoHeight: 0,
-            size: videoMeta.size || null,
-            driveUrl: `https://drive.google.com/file/d/${fileId}/view`,
-            previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
-            streamUrl: `${baseUrl}/stream/${fileId}`,
-            playbackQuality: "original",
-            lowQualityFileId: null,
-            thumbnailFileId,
-            thumbnailDriveUrl: thumbnailFileId
-                ? `https://drive.google.com/file/d/${thumbnailFileId}/view`
-                : null,
-            thumbnailPreviewUrl: thumbnailFileId
-                ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbnailFileId)}&sz=w640`
-                : null
+            baseUrl: requestBaseUrl(req),
+            videoMeta,
+            videoName: videoMeta.name || "video.mp4",
+            thumbnailFileId: thumbnailMeta?.id || null,
+            storedVideoSize: Number(videoMeta.size) || 0,
+            dimensions: { width: 0, height: 0 }
         });
+        rememberUploadState(uploadId, { status: "completed", result });
+        return res.json(result);
     } catch (error) {
         console.error("UPLOAD STATUS ERROR:", error.message);
-        return res.status(503)
-            .set("Cache-Control", "no-store")
-            .set("Retry-After", "5")
-            .json({
-                success: false,
-                pending: true,
-                error: "Upload status is temporarily unavailable.",
-                retryAfterSeconds: 5
-            });
+        return res.status(503).set("Retry-After", "5").json({
+            success: false,
+            pending: true,
+            error: "Upload status is temporarily unavailable.",
+            retryAfterSeconds: 5
+        });
     }
 });
 
+// Kept so older cached pages keep working.
 app.get("/upload/queue-status/:uploadId", (req, res) => {
     const id = String(req.params.uploadId || "").slice(0, 120);
-    let state = uploadQueueStates.get(id);
+    const state = uploadJobStates.get(id);
     res.set("Cache-Control", "no-store");
-
-    // Never trust a cached "queued" label by itself. The ID must still map
-    // to a live request physically present in the FIFO queue.
-    if (state?.status === "queued") {
-        const index = uploadQueue.findIndex(item =>
-            item.id === id &&
-            !item.cancelled &&
-            !item.req.aborted &&
-            !item.res.destroyed
-        );
-        if (index < 0) {
-            uploadQueueStates.delete(id);
-            state = null;
-        } else {
-            state = {
-                ...state,
-                status: "queued",
-                position: index + 1,
-                updatedAt: Date.now()
-            };
-            uploadQueueStates.set(id, state);
-        }
-    }
-
-    if (!state) return res.json({
+    if (!state) return res.json({ success: true, status: "not-found", position: 0, activeUploads, capacity: getAdaptiveUploadLimit() });
+    res.json({
         success: true,
-        status: "not-found",
-        position: 0,
+        status: state.status === "converting" || state.status === "saving" ? "uploading" : state.status,
+        position: state.status === "queued" ? uploadQueuePosition(id) : 0,
         activeUploads,
         capacity: getAdaptiveUploadLimit()
     });
-    res.json({ success: true, ...state, activeUploads, capacity: getAdaptiveUploadLimit() });
 });
 
 app.get("/auth/status", async (req, res) => {
@@ -1082,231 +1052,235 @@ app.get("/auth/status", async (req, res) => {
     }
 });
 
+function buildUploadResult({ uploadId, baseUrl, videoMeta, videoName, thumbnailFileId, storedVideoSize, dimensions }) {
+    const fileId = videoMeta.id;
+    return {
+        success: true,
+        uploadId,
+        fileId,
+        name: videoMeta.name || videoName,
+        mimeType: "video/mp4",
+        format: "mp4",
+        videoWidth: Number(dimensions?.width) || 0,
+        videoHeight: Number(dimensions?.height) || 0,
+        size: videoMeta.size || storedVideoSize,
+        driveUrl: `https://drive.google.com/file/d/${fileId}/view`,
+        previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
+        streamUrl: `${baseUrl}/stream/${fileId}`,
+        playbackQuality: "original",
+        lowQualityFileId: null,
+        thumbnailFileId,
+        thumbnailDriveUrl: thumbnailFileId
+            ? `https://drive.google.com/file/d/${thumbnailFileId}/view`
+            : null,
+        thumbnailPreviewUrl: thumbnailFileId
+            ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbnailFileId)}&sz=w640`
+            : null
+    };
+}
+
+function isTransientDriveError(error) {
+    const status = statusOf(error);
+    if (status === 408 || status === 429 || status >= 500) return true;
+    return /ECONNRESET|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|aborted|timed out|network/i
+        .test(String(error?.message || "")) || !status;
+}
+
+// Drive create with retry. A stream cannot be replayed, so every attempt builds
+// a fresh request. After a failed attempt we ask Drive whether the file did
+// land (recover()) so a retry never creates a duplicate.
+async function driveCreateWithRetry(d, buildParams, recover) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        const params = buildParams();
+        const body = params.media?.body;
+        const watchdog = setTimeout(() => {
+            try { body?.destroy(new Error("Google Drive upload timed out.")); } catch {}
+        }, DRIVE_UPLOAD_TIMEOUT_MS);
+        try {
+            return (await d.files.create(params)).data;
+        } catch (error) {
+            lastError = error;
+            try { body?.destroy(); } catch {}
+            console.warn("DRIVE CREATE ATTEMPT " + attempt + " FAILED:", error.message);
+            if (recover) {
+                try {
+                    const landed = await recover();
+                    if (landed?.id) return landed;
+                } catch {}
+            }
+            if (attempt === 3 || !isTransientDriveError(error)) throw error;
+            await new Promise(resolve => setTimeout(resolve, 2000 * attempt * attempt));
+        } finally {
+            clearTimeout(watchdog);
+        }
+    }
+    throw lastError || new Error("Google Drive upload failed.");
+}
+
+async function processUploadJob(job) {
+    const { uploadId, baseUrl, paths } = job;
+    rememberUploadState(uploadId, { status: "converting" });
+    const d = await getDrive();
+
+    const videoName = `${path.basename(job.name, path.extname(job.name)) || "ThoVid-video"}.mp4`;
+
+    // Check Drive BEFORE transcoding: a retry can reuse a finished upload.
+    let videoMeta = await findExistingUpload(uploadId);
+    let folderId = videoMeta?.parents?.[0] || null;
+    let storedVideoSize = Number(videoMeta?.size) || 0;
+    let dimensions = { width: 0, height: 0 };
+
+    if (!videoMeta) {
+        try { dimensions = await probeVideoStreams(paths.video); }
+        catch (probeError) { console.warn("Could not read source video dimensions:", probeError.message); }
+
+        paths.converted = await convertVideoToMp4(paths.video);
+        if (path.extname(paths.converted).toLowerCase() !== ".mp4") {
+            throw new Error("Video conversion did not produce an MP4 file.");
+        }
+        storedVideoSize = fs.statSync(paths.converted).size;
+
+        rememberUploadState(uploadId, { status: "saving" });
+        folderId = await createOrFindVideoFolder(videoName, uploadId);
+
+        const startedAt = Date.now();
+        console.log("DRIVE VIDEO UPLOAD START:", { uploadId, bytes: storedVideoSize });
+        videoMeta = await driveCreateWithRetry(d, () => ({
+            requestBody: {
+                name: videoName,
+                parents: [folderId],
+                description: "ThoVid video",
+                appProperties: { thovidUploadId: uploadId }
+            },
+            media: { mimeType: "video/mp4", body: fs.createReadStream(paths.converted) },
+            fields: "id,name,mimeType,size,parents,appProperties"
+        }), () => findExistingUpload(uploadId));
+        console.log("DRIVE VIDEO UPLOAD COMPLETE:", {
+            uploadId, seconds: Math.round((Date.now() - startedAt) / 1000),
+            bytes: Number(videoMeta.size) || storedVideoSize
+        });
+        if (!videoMeta?.id) throw new Error("Google Drive did not return a video file ID.");
+    }
+
+    rememberUploadState(uploadId, { status: "saving" });
+    // Never publish a Firebase video record until Drive confirms the file is readable.
+    await makePublic(videoMeta.id);
+
+    let thumbnailMeta = await findExistingThumbnail(uploadId);
+    let thumbnailFileId = thumbnailMeta?.id || null;
+    if (!thumbnailFileId && paths.thumbnail && folderId) {
+        thumbnailMeta = await driveCreateWithRetry(d, () => ({
+            requestBody: {
+                name: String(job.thumbnailName || "thumbnail.jpg").slice(0, 240),
+                parents: [folderId],
+                description: "ThoVid video thumbnail",
+                appProperties: { thovidThumbnailFor: uploadId }
+            },
+            media: { mimeType: job.thumbnailMime || "image/jpeg", body: fs.createReadStream(paths.thumbnail) },
+            fields: "id,name,mimeType,size,appProperties"
+        }), () => findExistingThumbnail(uploadId));
+        thumbnailFileId = thumbnailMeta?.id || null;
+        if (!thumbnailFileId) throw new Error("Google Drive did not return a thumbnail file ID.");
+    }
+    if (thumbnailFileId) await makePublic(thumbnailFileId);
+
+    return buildUploadResult({
+        uploadId, baseUrl, videoMeta, videoName, thumbnailFileId, storedVideoSize, dimensions
+    });
+}
+
+async function runUploadJob(job) {
+    const { uploadId, paths } = job;
+    let release = null;
+    try {
+        release = await acquireProcessingSlot(uploadId);
+        const result = await processUploadJob(job);
+        rememberUploadState(uploadId, { status: "completed", result, error: null });
+        console.log("Upload complete:", result.fileId);
+    } catch (error) {
+        console.error("UPLOAD ERROR:", error.message || error);
+        rememberUploadState(uploadId, {
+            status: "failed",
+            error: error.message || "Upload failed.",
+            retryable: error.nonRetryable !== true
+        });
+    } finally {
+        cleanup(paths.video);
+        cleanup(paths.converted);
+        cleanup(paths.thumbnail);
+        if (release) release();
+    }
+}
+
 app.post(
     "/upload",
-    uploadGate,
+    beginUploadReceive,
     upload.fields([
         { name: "video", maxCount: 1 },
         { name: "thumbnail", maxCount: 1 }
     ]),
-    async (req, res) => {
-        let localVideo = null;
-        let localConvertedVideo = null;
-        let localThumbnail = null;
-        let uploadId = null;
+    (req, res) => {
+        const uploadId = req.thovidUploadId;
+        const videoFile = req.files?.video?.[0];
+        const thumbnailFile = req.files?.thumbnail?.[0];
+        res.set("Cache-Control", "no-store");
 
-        try {
-            const videoFile = req.files?.video?.[0];
-            const thumbnailFile = req.files?.thumbnail?.[0];
-
-            if (!videoFile) {
-                return res.status(400).json({
-                    success: false,
-                    error: "No video file was uploaded."
-                });
-            }
-
-            localVideo = videoFile.path;
-            localThumbnail = thumbnailFile?.path || null;
-
-            console.log("UPLOAD RECEIVED:", {
-                uploadId: String(req.body.uploadId || "pending"),
-                receiveSeconds: req.thovidUploadStartedAt
-                    ? Math.round((Date.now() - req.thovidUploadStartedAt) / 1000)
-                    : null,
-                videoBytes: Number(videoFile.size) || 0,
-                thumbnailBytes: Number(thumbnailFile?.size) || 0
-            });
-
-            // Use the same ID the browser sends in X-ThoVid-Upload-Id.
-            // The upload-status endpoint is polled with that ID after a proxy/network interruption.
-            uploadId = safeUploadId(req.headers["x-thovid-upload-id"] || req.body.uploadId || req.thovidUploadQueueId);
-            rememberUploadState(uploadId, { status: "processing" });
-            const d = await getDrive();
-
-            const requestedVideoName = String(
-                req.body.name || videoFile.originalname
-            ).slice(0, 240);
-
-            const mp4BaseName = path.basename(requestedVideoName, path.extname(requestedVideoName)) || "ThoVid-video";
-            const videoName = `${mp4BaseName}.mp4`;
-
-            // Check Drive BEFORE transcoding. A retry can reuse a completed
-            // uploadId immediately instead of converting and uploading again.
-            let videoMeta = await findExistingUpload(uploadId);
-            let fileId;
-            let folderId;
-            let storedVideoSize = Number(videoMeta?.size) || 0;
-            let streamsForResponse = { width: 0, height: 0 };
-
-            if (videoMeta) {
-                fileId = videoMeta.id;
-                folderId = videoMeta.parents?.[0] || null;
-            } else {
-                try { streamsForResponse = await probeVideoStreams(localVideo); }
-                catch (probeError) { console.warn("Could not read source video dimensions:", probeError.message); }
-                localConvertedVideo = await convertVideoToMp4(localVideo);
-                if (path.extname(localConvertedVideo).toLowerCase() !== ".mp4") {
-                    throw new Error("Video conversion did not produce an MP4 file.");
-                }
-                storedVideoSize = fs.statSync(localConvertedVideo).size;
-
-                folderId = await createOrFindVideoFolder(
-                    videoName,
-                    uploadId
-                );
-
-                const driveUploadStartedAt = Date.now();
-                console.log("DRIVE VIDEO UPLOAD START:", { uploadId, bytes: storedVideoSize });
-                const result = await d.files.create({
-                    requestBody: {
-                        name: videoName,
-                        parents: [folderId],
-                        description: "ThoVid video",
-                        appProperties: {
-                            thovidUploadId: uploadId
-                        }
-                    },
-                    media: {
-                        mimeType: "video/mp4",
-                        body: fs.createReadStream(localConvertedVideo)
-                    },
-                    fields: "id,name,mimeType,size,parents,appProperties"
-                });
-
-                videoMeta = result.data;
-                console.log("DRIVE VIDEO UPLOAD COMPLETE:", { uploadId, seconds: Math.round((Date.now() - driveUploadStartedAt) / 1000), bytes: Number(videoMeta.size) || storedVideoSize });
-                fileId = videoMeta.id;
-
-                if (!fileId) {
-                    throw new Error(
-                        "Google Drive did not return a video file ID."
-                    );
-                }
-
-            }
-
-            // This also repairs files found by an upload retry. Never publish a
-            // Firebase video record until Drive confirms the file is readable.
-            await makePublic(fileId);
-
-            let thumbnailMeta = await findExistingThumbnail(uploadId);
-            let thumbnailFileId = thumbnailMeta?.id || null;
-
-            if (
-                !thumbnailFileId &&
-                thumbnailFile &&
-                localThumbnail &&
-                folderId
-            ) {
-                const result = await d.files.create({
-                    requestBody: {
-                        name: String(
-                            req.body.thumbnailName ||
-                            thumbnailFile.originalname
-                        ).slice(0, 240),
-                        parents: [folderId],
-                        description: "ThoVid video thumbnail",
-                        appProperties: {
-                            thovidThumbnailFor: uploadId
-                        }
-                    },
-                    media: {
-                        mimeType:
-                            thumbnailFile.mimetype || "image/jpeg",
-                        body: fs.createReadStream(localThumbnail)
-                    },
-                    fields: "id,name,mimeType,size,appProperties"
-                });
-
-                thumbnailMeta = result.data;
-                thumbnailFileId = thumbnailMeta.id;
-
-                if (!thumbnailFileId) {
-                    throw new Error(
-                        "Google Drive did not return a thumbnail file ID."
-                    );
-                }
-
-            }
-
-            // Apply/repair sharing for both new and previously-created thumbnails.
-            if (thumbnailFileId) await makePublic(thumbnailFileId);
-
-            cleanup(localVideo);
-            localVideo = null;
-            cleanup(localConvertedVideo);
-            localConvertedVideo = null;
-
-            cleanup(localThumbnail);
-            localThumbnail = null;
-
-            const protocol = String(
-                req.headers["x-forwarded-proto"] || req.protocol
-            ).split(",")[0].trim();
-
-            const baseUrl = `${protocol}://${req.get("host")}`;
-
-            const thumbnailDriveUrl = thumbnailFileId
-                ? `https://drive.google.com/file/d/${thumbnailFileId}/view`
-                : null;
-
-            res.set("Cache-Control", "no-store");
-
-            const uploadResponse = {
-                success: true,
-                uploadId,
-                fileId,
-                name: videoMeta.name || videoName,
-                mimeType: "video/mp4",
-                format: "mp4",
-                videoWidth: Number(streamsForResponse?.width) || 0,
-                videoHeight: Number(streamsForResponse?.height) || 0,
-                size: videoMeta.size || storedVideoSize,
-                driveUrl:
-                    `https://drive.google.com/file/d/${fileId}/view`,
-                previewUrl:
-                    `https://drive.google.com/file/d/${fileId}/preview`,
-                streamUrl: `${baseUrl}/stream/${fileId}`,
-                playbackQuality: "original",
-                lowQualityFileId: null,
-                thumbnailFileId,
-                thumbnailDriveUrl,
-                thumbnailPreviewUrl: thumbnailFileId
-                    ? `https://drive.google.com/thumbnail?id=${encodeURIComponent(thumbnailFileId)}&sz=w640`
-                    : null
-            };
-            rememberUploadState(uploadId, { status: "completed", result: uploadResponse });
-            res.json(uploadResponse);
-
-            console.log("Upload complete:", fileId);
-        } catch (error) {
-            console.error(
-                "UPLOAD ERROR:",
-                error.message || error
-            );
-            if (uploadId) {
-                rememberUploadState(uploadId, {
-                    status: "failed",
-                    error: error.message || "Upload failed."
-                });
-            }
-
-            cleanup(localVideo);
-            cleanup(localConvertedVideo);
-            cleanup(localThumbnail);
-
-            if (!res.headersSent && !res.destroyed) {
-                res.status(500).json({
-                    success: false,
-                    error: error.message || "Upload failed."
-                });
-            }
-        } finally {
-            req.releaseUploadGate?.();
+        if (!videoFile) {
+            req.finishReceive?.();
+            cleanup(thumbnailFile?.path);
+            rememberUploadState(uploadId, { status: "failed", error: "No video file was uploaded.", retryable: false });
+            return res.status(400).json({ success: false, retryable: false, error: "No video file was uploaded." });
         }
+
+        const job = {
+            uploadId,
+            baseUrl: requestBaseUrl(req),
+            name: String(req.body?.name || videoFile.originalname || "ThoVid-video").slice(0, 240),
+            thumbnailName: String(req.body?.thumbnailName || thumbnailFile?.originalname || "thumbnail.jpg"),
+            thumbnailMime: thumbnailFile?.mimetype || "image/jpeg",
+            paths: {
+                video: videoFile.path,
+                converted: null,
+                thumbnail: thumbnailFile?.path || null
+            }
+        };
+
+        console.log("UPLOAD RECEIVED:", {
+            uploadId,
+            receiveSeconds: Math.round((Date.now() - (uploadJobStates.get(uploadId)?.receivingStartedAt || Date.now())) / 1000),
+            videoBytes: Number(videoFile.size) || 0,
+            thumbnailBytes: Number(thumbnailFile?.size) || 0
+        });
+
+        req.finishReceive?.();
+        rememberUploadState(uploadId, { status: "queued", queuedAt: Date.now(), videoBytes: Number(videoFile.size) || 0 });
+        // Starts synchronously up to its first await, so the queue position below is accurate.
+        void runUploadJob(job);
+        res.status(202).json({
+            success: true,
+            accepted: true,
+            pending: true,
+            uploadId,
+            state: "queued",
+            position: uploadQueuePosition(uploadId),
+            retryAfterSeconds: 3
+        });
     }
 );
+
+// Drop upload bookkeeping that can no longer matter.
+setInterval(() => {
+    const now = Date.now();
+    for (const [id, state] of uploadJobStates) {
+        if (PENDING_UPLOAD_STATES.has(state.status) && now - (state.updatedAt || 0) > 6 * 60 * 60 * 1000) {
+            rememberUploadState(id, { status: "failed", error: "Upload timed out on the server.", retryable: true });
+        }
+    }
+    for (const [id, check] of driveRecoveryChecks) {
+        if (now - check.at > 60 * 1000) driveRecoveryChecks.delete(id);
+    }
+}, 5 * 60 * 1000).unref();
 
 // Security: never allow anyone to delete an arbitrary Google Drive file ID.
 async function isAuthorizedMediaDeleter(user) {
@@ -1658,25 +1632,43 @@ function verifyPremiumStreamTicket(ticket, expectedFileId) {
 }
 
 const premiumVideoLookupCache = new Map();
+const premiumVideoLookupInflight = new Map();
+// Looks one video up by its Drive ID. The old code downloaded the ENTIRE
+// /videos tree from Firebase every 30 seconds per file. This uses an indexed
+// query (add ".indexOn": ["driveFileId"] under "videos" in your Firebase rules),
+// caches the answer, and shares one lookup between parallel range requests.
 async function findVideoRecordByDriveId(fileId) {
     if (!firebaseAdminReady) {
         const error = new Error("Firebase Admin is required to verify video access.");
         error.httpStatus = 503;
         throw error;
     }
-    const cached = premiumVideoLookupCache.get(String(fileId));
+    const key = String(fileId);
+    const cached = premiumVideoLookupCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.video;
-    const snap = await firebaseAdmin.database().ref("videos").get();
-    const videos = snap.val() || {};
-    for (const [videoKey, video] of Object.entries(videos)) {
-        if (video && String(video.driveFileId || "") === String(fileId)) {
-            const found = { key: videoKey, ...video };
-            premiumVideoLookupCache.set(String(fileId), { video: found, expiresAt: Date.now() + 30000 });
-            return found;
+    if (premiumVideoLookupInflight.has(key)) return premiumVideoLookupInflight.get(key);
+
+    const lookup = (async () => {
+        const snap = await firebaseAdmin.database().ref("videos")
+            .orderByChild("driveFileId").equalTo(key).limitToFirst(1).get();
+        let found = null;
+        snap.forEach(child => {
+            const video = child.val();
+            if (video && String(video.driveFileId || "") === key) {
+                found = { key: child.key, ...video };
+                return true;
+            }
+            return false;
+        });
+        if (premiumVideoLookupCache.size >= 2000) {
+            premiumVideoLookupCache.delete(premiumVideoLookupCache.keys().next().value);
         }
-    }
-    premiumVideoLookupCache.set(String(fileId), { video: null, expiresAt: Date.now() + 30000 });
-    return null;
+        premiumVideoLookupCache.set(key, { video: found, expiresAt: Date.now() + (found ? 180000 : 60000) });
+        return found;
+    })().finally(() => premiumVideoLookupInflight.delete(key));
+
+    premiumVideoLookupInflight.set(key, lookup);
+    return lookup;
 }
 
 app.post("/premium/stream-ticket", async (req, res) => {
@@ -3177,16 +3169,14 @@ async function verifyExistingLiveMp4(d, fileId, streamId) {
 
 async function processLiveRecording(streamId) {
     if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return;
-    if (activeUploads > 0) {
-        setTimeout(() => { void processLiveRecording(streamId); }, 15000);
-        return;
-    }
 
     liveRecordingWorkers.add(streamId);
-    activeUploads++;
+    let releaseSlot = null;
     let assembledPath = null;
     let convertedPath = null;
     try {
+        // Wait in the same FIFO pool as uploads instead of polling every 15 s.
+        releaseSlot = await acquireProcessingSlot("live-" + streamId);
         const ref = liveRecordingRef(streamId);
         const snap = await ref.get();
         const job = snap.val();
@@ -3221,7 +3211,7 @@ async function processLiveRecording(streamId) {
                     fields:"nextPageToken,files(id,name,mimeType,size)"
                 });
                 for (const file of page.data.files || []) {
-                    const match = String(file.name || "").match(/^segment-(\\d+)\\.bin$/i);
+                    const match = String(file.name || "").match(/^segment-(\d+)\.bin$/i);
                     if (!match || file.mimeType === "application/vnd.google-apps.folder") continue;
                     const index = Number(match[1]);
                     if (!Number.isSafeInteger(index)) continue;
@@ -3369,10 +3359,60 @@ async function processLiveRecording(streamId) {
     } finally {
         if (assembledPath) cleanup(assembledPath);
         if (convertedPath && convertedPath !== assembledPath) cleanup(convertedPath);
-        activeUploads = Math.max(0, activeUploads - 1);
+        if (releaseSlot) releaseSlot();
         liveRecordingWorkers.delete(streamId);
-        pumpUploadQueue();
     }
+}
+
+// Per-stream context cache: the owner check, manifest and chunk index are read
+// from Firebase once, not on every 5-second segment.
+const liveChunkContext = new Map();
+const LIVE_CONTEXT_TTL_MS = 15 * 60 * 1000;
+const LIVE_ADMIN_EMAIL = "thomaxthan4@gmail.com";
+
+async function getLiveChunkContext(streamId, user, req) {
+    const cached = liveChunkContext.get(streamId);
+    if (cached && cached.expiresAt > Date.now()) {
+        cached.expiresAt = Date.now() + LIVE_CONTEXT_TTL_MS;
+        return cached;
+    }
+    const liveSnap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
+    if (!liveSnap.exists()) {
+        const error = new Error("Livestream not found.");
+        error.httpStatus = 404;
+        throw error;
+    }
+    const live = liveSnap.val();
+    if (live.ownerId !== user.uid && user.email !== LIVE_ADMIN_EMAIL) {
+        const error = new Error("You cannot save this livestream.");
+        error.httpStatus = 403;
+        throw error;
+    }
+    const ref = liveRecordingRef(streamId);
+    let manifest = (await ref.get()).val();
+    if (!manifest) {
+        const folderId = await createOrFindVideoFolder("Live " + streamId, "live-" + streamId);
+        manifest = {
+            streamId, ownerId:live.ownerId, ownerEmail:live.ownerEmail || user.email || "",
+            channelId:live.channelId, title:live.title || "Live stream",
+            description:live.description || "", mimeType:req.file?.mimetype || "video/webm",
+            folderId, videoId:firebaseAdmin.database().ref("videos").push().key,
+            serverBase:(requestBaseUrl(req)).replace(/\/+$/,""),
+            startedAt:Number(live.createdAt || Date.now()), status:"recording", chunks:{}
+        };
+        await ref.set(manifest);
+    }
+    const context = {
+        manifest,
+        chunks: { ...(manifest.chunks || {}) },
+        expiresAt: Date.now() + LIVE_CONTEXT_TTL_MS,
+        lastStatusWriteAt: 0
+    };
+    if (liveChunkContext.size >= 200) {
+        liveChunkContext.delete(liveChunkContext.keys().next().value);
+    }
+    liveChunkContext.set(streamId, context);
+    return context;
 }
 
 app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), async (req,res) => {
@@ -3383,42 +3423,26 @@ app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), asyn
         if (!validLiveId(streamId) || !Number.isSafeInteger(index) || index < 0 || index > 200000 || !req.file?.buffer?.length) {
             return res.status(400).json({success:false,error:"Invalid recording segment."});
         }
-        const liveSnap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
-        if (!liveSnap.exists()) return res.status(404).json({success:false,error:"Livestream not found."});
-        const live = liveSnap.val();
-        if (live.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
-            return res.status(403).json({success:false,error:"You cannot save this livestream."});
-        }
-        const ref = liveRecordingRef(streamId);
-        let manifestSnap = await ref.get();
-        let manifest = manifestSnap.val();
-        if (!manifest) {
-            const folderId = await createOrFindVideoFolder("Live " + streamId, "live-" + streamId);
-            manifest = {
-                streamId, ownerId:live.ownerId, ownerEmail:live.ownerEmail || user.email || "",
-                channelId:live.channelId, title:live.title || "Live stream",
-                description:live.description || "", mimeType:req.file.mimetype || "video/webm",
-                folderId, videoId:firebaseAdmin.database().ref("videos").push().key,
-                serverBase:("https://" + req.get("host")).replace(/\/+$/,""),
-                startedAt:Number(live.createdAt || Date.now()), status:"recording", chunks:{}
-            };
-            await ref.set(manifest);
-        }
-        if (manifest.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+        const context = await getLiveChunkContext(streamId, user, req);
+        if (context.manifest.ownerId !== user.uid && user.email !== LIVE_ADMIN_EMAIL) {
             return res.status(403).json({success:false,error:"Recording owner mismatch."});
         }
-        const prior = manifest.chunks?.[String(index)];
+        const prior = context.chunks[String(index)];
         if (prior?.fileId) return res.json({success:true,index,fileId:prior.fileId,duplicate:true});
+
         const d = await getDrive();
-        const chunkKey = streamId + "-" + index;
-        const existing = await findByAppProperty("thovidLiveChunkId", chunkKey);
-        let saved = existing.find(file => file.mimeType !== "application/vnd.google-apps.folder");
+        let saved = null;
+        // Only a retry can have a copy already in Drive; skip the lookup on the normal path.
+        if (String(req.body?.retry || "") === "1") {
+            const existing = await findByAppProperty("thovidLiveChunkId", streamId + "-" + index);
+            saved = existing.find(file => file.mimeType !== "application/vnd.google-apps.folder") || null;
+        }
         if (!saved) {
             const created = await d.files.create({
                 requestBody:{
                     name:"segment-" + String(index).padStart(8,"0") + ".bin",
-                    parents:[manifest.folderId],
-                    appProperties:{ thovidLiveChunkId:chunkKey, thovidLiveStreamId:streamId }
+                    parents:[context.manifest.folderId],
+                    appProperties:{ thovidLiveChunkId:streamId + "-" + index, thovidLiveStreamId:streamId }
                 },
                 media:{ mimeType:"application/octet-stream", body:require("stream").Readable.from(req.file.buffer) },
                 fields:"id,name,size"
@@ -3426,10 +3450,21 @@ app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), asyn
             saved = created.data;
         }
         if (!saved?.id) throw new Error("Google Drive did not confirm this recording segment.");
-        await ref.child("chunks").child(String(index)).set({
-            fileId:saved.id, size:Number(saved.size) || req.file.size, savedAt:Date.now()
-        });
-        await ref.update({ status:"recording", mimeType:manifest.mimeType || req.file.mimetype || "video/webm", lastChunkAt:Date.now(), updatedAt:Date.now() });
+
+        const entry = { fileId:saved.id, size:Number(saved.size) || req.file.size, savedAt:Date.now() };
+        const ref = liveRecordingRef(streamId);
+        await ref.child("chunks").child(String(index)).set(entry);
+        context.chunks[String(index)] = entry;
+
+        const now = Date.now();
+        if (now - context.lastStatusWriteAt > 30000) {
+            context.lastStatusWriteAt = now;
+            await ref.update({
+                status:"recording",
+                mimeType:context.manifest.mimeType || req.file.mimetype || "video/webm",
+                lastChunkAt:now, updatedAt:now
+            });
+        }
         res.json({success:true,index,fileId:saved.id});
     } catch (error) {
         console.error("LIVE CHUNK SAVE ERROR:", error.message);
@@ -3462,6 +3497,7 @@ app.post("/live/recording/finalize/:streamId", async (req,res) => {
             sourceMode:String(req.body?.sourceMode || "").slice(0,40),
             updatedAt:Date.now(), error:null
         });
+        liveChunkContext.delete(streamId);
         void processLiveRecording(streamId);
         res.status(202).json({success:true,status:"finalizing"});
     } catch (error) {
@@ -3521,10 +3557,12 @@ app.post("/live/create", async (req, res) => {
             madeForKids: req.body?.madeForKids === true,
             status: "waiting",
             createdAt: Date.now(),
-            viewerCount: 0
+            viewerCount: 0,
+            serverBase: requestBaseUrl(req).replace(/\/+$/, ""),
+            heartbeatAt: Date.now()
         };
         await firebaseAdmin.database().ref("liveStreams").child(streamId).set(session);
-        liveRooms.set(streamId, { publisher:null, viewers:new Map(), ownerId:user.uid });
+        liveRooms.set(streamId, { publisher:null, viewers:new Map(), ownerId:user.uid, publisherLostAt:0, endTimer:null, countTimer:null });
         res.set("Cache-Control", "no-store");
         res.json({ success:true, streamId, viewerUrl: String(req.headers.origin || "") + "?live=" + streamId, maxViewers:MAX_LIVE_VIEWERS });
     } catch (error) {
@@ -3536,7 +3574,34 @@ app.post("/live/create", async (req, res) => {
     }
 });
 
+const LIVE_PUBLISHER_GRACE_MS = Math.max(15000, Number(process.env.LIVE_PUBLISHER_GRACE_MS) || 60000);
+const LIVE_HEARTBEAT_MS = 30 * 1000;
+const LIVE_STALE_MS = 100 * 1000;
+
+function hostnameOf(value) {
+    try { return new URL(String(value)).hostname.toLowerCase(); } catch { return ""; }
+}
+function requestHostname(req) {
+    return String(req?.headers?.host || "").split(":")[0].toLowerCase();
+}
+// A stream belongs to the one server that created it (its WebRTC signaling
+// room only exists there). Any OTHER server must never end that stream just
+// because it has no local room for it.
+function liveHostedHere(streamId, session, host) {
+    const owner = hostnameOf(session?.serverBase);
+    if (owner) return owner === host;
+    return liveRooms.has(streamId);
+}
+function liveError(message, code) {
+    const error = new Error(message);
+    error.liveCode = code;
+    return error;
+}
+
 async function thovidMarkLiveEnded(streamId, reason = "publisher-disconnected") {
+    const room = liveRooms.get(streamId);
+    if (room?.endTimer) { clearTimeout(room.endTimer); room.endTimer = null; }
+    if (room?.countTimer) { clearTimeout(room.countTimer); room.countTimer = null; }
     const db = firebaseAdmin.database();
     const updates = {};
     updates["liveStreams/" + streamId + "/status"] = "ended";
@@ -3545,7 +3610,6 @@ async function thovidMarkLiveEnded(streamId, reason = "publisher-disconnected") 
     updates["activeLiveStreams/" + streamId] = null;
     try { await db.ref().update(updates); }
     catch (error) { console.warn("Could not clear stale live stream " + streamId + " (" + reason + "):", error.message); }
-    const room = liveRooms.get(streamId);
     if (room) {
         for (const viewer of room.viewers.values()) {
             wsSend(viewer.ws, {type:"stream-ended"});
@@ -3558,7 +3622,9 @@ async function thovidMarkLiveEnded(streamId, reason = "publisher-disconnected") 
         liveRooms.delete(streamId);
     }
 }
+
 app.get("/live/status/:streamId", async (req, res) => {
+    res.set("Cache-Control", "no-store");
     try {
         const streamId = String(req.params.streamId || "");
         if (!validLiveId(streamId)) return res.status(400).json({success:false,error:"Invalid stream ID."});
@@ -3569,15 +3635,34 @@ app.get("/live/status/:streamId", async (req, res) => {
             return res.status(404).json({success:false,status:"ended",error:"Live stream not found."});
         }
         const value = snap.val();
-        const room = liveRooms.get(streamId);
-        const publisherConnected = !!room?.publisher && room.publisher.ws.readyState === WebSocket.OPEN;
-        if (value.status !== "live" || !publisherConnected) {
-            await thovidMarkLiveEnded(streamId, publisherConnected ? "session-not-live" : "publisher-missing");
-            res.set("Cache-Control", "no-store");
-            return res.status(410).json({success:false,streamId,status:"ended",error:"This stream has ended or the broadcaster disconnected."});
+        if (value.status === "ended") {
+            return res.status(410).json({success:false,streamId,status:"ended",error:"This stream has ended."});
         }
-        res.set("Cache-Control", "no-store");
-        res.json({success:true,streamId,title:value.title || "Live stream",description:value.description || "",category:value.category || "Entertainment",madeForKids:value.madeForKids === true,status:"live",channelId:value.channelId,viewerCount:Number(value.viewerCount || 0)});
+        const now = Date.now();
+        const hostedHere = liveHostedHere(streamId, value, requestHostname(req));
+        let live = value.status === "live";
+
+        if (hostedHere) {
+            const room = liveRooms.get(streamId);
+            const publisherConnected = !!room?.publisher && room.publisher.ws.readyState === WebSocket.OPEN;
+            // A dropped signaling socket is given time to reconnect before the
+            // stream is declared dead (also covers a fresh restart of this server).
+            const withinGrace = room
+                ? (room.publisherLostAt && now - room.publisherLostAt < LIVE_PUBLISHER_GRACE_MS)
+                : (now - SERVER_STARTED_AT < LIVE_PUBLISHER_GRACE_MS);
+            if (live && !publisherConnected && !withinGrace) {
+                await thovidMarkLiveEnded(streamId, "publisher-missing");
+                return res.status(410).json({success:false,streamId,status:"ended",error:"This stream has ended or the broadcaster disconnected."});
+            }
+        } else if (live) {
+            // Hosted on another server: trust its Firebase heartbeat, never mutate.
+            if (now - Number(value.heartbeatAt || 0) > LIVE_STALE_MS) {
+                return res.status(409).json({success:false,streamId,status:"stale",liveServer:value.serverBase || "",error:"Waiting for the hosting server's heartbeat."});
+            }
+        }
+        if (!live) return res.status(409).json({success:false,streamId,status:value.status || "waiting",error:"This stream is not live yet."});
+
+        res.json({success:true,streamId,title:value.title || "Live stream",description:value.description || "",category:value.category || "Entertainment",madeForKids:value.madeForKids === true,status:"live",channelId:value.channelId,viewerCount:Number(value.viewerCount || 0),liveServer:value.serverBase || ""});
     } catch (error) {
         res.status(500).json({success:false,error:"Could not read live stream status."});
     }
@@ -3774,16 +3859,6 @@ app.use((req, res) => {
 app.use((error, req, res, next) => {
     console.error("HTTP REQUEST ERROR:", error?.stack || error);
 
-    // Always release the FIFO upload slot if multipart parsing fails.
-    // Otherwise one malformed/oversized Chromebook upload can occupy a slot
-    // indefinitely and make later uploads appear stuck.
-    req.releaseUploadGate?.();
-
-    if (res.headersSent || res.destroyed) return next(error);
-    // Preserve Access-Control-Allow-Origin from the CORS middleware. Replacing
-    // it with "*" here can cause browser CORS failures on error responses.
-    res.setHeader("Cache-Control", "no-store");
-
     const isMulterError = error instanceof multer.MulterError;
     const status = Number(error?.status || error?.statusCode) ||
         (isMulterError ? (error.code === "LIMIT_FILE_SIZE" ? 413 : 400) : 500);
@@ -3793,8 +3868,26 @@ app.use((error, req, res, next) => {
             ? (error.message || "The uploaded file could not be read.")
             : (error?.message || "The server could not complete this request."));
 
+    // A failed multipart read must free its receive slot and record the failure,
+    // otherwise /upload/status would report "receiving" forever.
+    req.finishReceive?.();
+    if (req.thovidUploadId) {
+        const state = uploadJobStates.get(req.thovidUploadId);
+        if (!state || state.status === "receiving") {
+            rememberUploadState(req.thovidUploadId, {
+                status: "failed",
+                error: message,
+                retryable: status !== 413 && !(isMulterError && error.code !== "LIMIT_UNEXPECTED_FILE")
+            });
+        }
+    }
+
+    if (res.headersSent || res.destroyed) return next(error);
+    // Preserve Access-Control-Allow-Origin from the CORS middleware.
+    res.setHeader("Cache-Control", "no-store");
     res.status(status >= 400 && status < 600 ? status : 500).json({
         success: false,
+        retryable: status !== 413,
         error: message
     });
 });
@@ -3805,7 +3898,9 @@ const server = http.createServer(app);
 server.requestTimeout = 0;
 server.timeout = 0;
 server.keepAliveTimeout = 120000;
-server.headersTimeout = 66000;
+// Must be GREATER than keepAliveTimeout, otherwise sockets are closed under
+// the proxy's feet and Render returns 502 (which the browser reports as CORS).
+server.headersTimeout = 125000;
 const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 
 server.on("upgrade", (request, socket, head) => {
@@ -3830,17 +3925,30 @@ async function updateLiveViewerCount(streamId, room) {
         console.warn("Could not update live viewer count:", error.message);
     }
 }
+// Joins/leaves arrive in bursts; one Firebase write per 1.5 s is enough.
+function scheduleViewerCount(streamId, room) {
+    if (room.countTimer) return;
+    room.countTimer = setTimeout(() => {
+        room.countTimer = null;
+        void updateLiveViewerCount(streamId, room);
+    }, 1500);
+}
 
-wss.on("connection", ws => {
+wss.on("connection", (ws, request) => {
     let client = null;
+    const reqHost = String(request?.headers?.host || "").split(":")[0].toLowerCase();
+    ws.isAlive = true;
+    ws.on("pong", () => { ws.isAlive = true; });
     let authTimer = setTimeout(() => {
         wsSend(ws,{type:"error",message:"Authentication timed out."});
         ws.close();
     }, 10000);
 
     ws.on("message", async raw => {
+        ws.isAlive = true;
         let message;
         try { message = JSON.parse(raw.toString()); } catch { return wsSend(ws,{type:"error",message:"Invalid message."}); }
+        if (message.type === "ping") return wsSend(ws,{type:"pong"});
 
         if (!client) {
             if (message.type !== "auth" || !message.token || !validLiveId(message.streamId) ||
@@ -3852,40 +3960,57 @@ wss.on("connection", ws => {
             try {
                 const decoded = await firebaseAdmin.auth().verifyIdToken(String(message.token));
                 const snap = await firebaseAdmin.database().ref("liveStreams").child(message.streamId).get();
-                if (!snap.exists()) throw new Error("Live stream does not exist.");
+                if (!snap.exists()) throw liveError("Live stream does not exist.", "missing");
                 const session = snap.val();
-                const room = liveRooms.get(message.streamId) || {publisher:null,viewers:new Map(),ownerId:session.ownerId};
+                if (session.status === "ended") throw liveError("This stream has ended.", "ended");
+
+                // Wrong server: report where the stream lives. Never end it from here.
+                if (!liveHostedHere(message.streamId, session, reqHost)) {
+                    wsSend(ws,{type:"error",code:"wrong-server",liveServer:session.serverBase || "",message:"This stream is hosted on another ThoVid server."});
+                    ws.close();
+                    return;
+                }
+
+                const room = liveRooms.get(message.streamId) || {publisher:null,viewers:new Map(),ownerId:session.ownerId,publisherLostAt:0,endTimer:null,countTimer:null};
                 liveRooms.set(message.streamId,room);
 
                 if (message.role === "publisher") {
-                    if (session.ownerId !== decoded.uid && decoded.email !== "thomaxthan4@gmail.com") throw new Error("Only the stream owner can publish.");
-                    if (room.publisher && room.publisher.ws.readyState === WebSocket.OPEN) throw new Error("A creator is already connected.");
+                    if (session.ownerId !== decoded.uid && decoded.email !== LIVE_ADMIN_EMAIL) throw liveError("Only the stream owner can publish.", "forbidden");
+                    // Reconnect: a half-dead old socket is replaced instead of blocking the creator.
+                    if (room.publisher && room.publisher.ws !== ws) { try { room.publisher.ws.terminate(); } catch {} }
                     client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"publisher",streamId:message.streamId,ws};
                     room.publisher = client;
-                    await firebaseAdmin.database().ref("liveStreams").child(message.streamId).update({status:"live",startedAt:Date.now()});
+                    room.publisherLostAt = 0;
+                    if (room.endTimer) { clearTimeout(room.endTimer); room.endTimer = null; }
+                    const patch = {heartbeatAt:Date.now()};
+                    if (session.status !== "live") { patch.status = "live"; patch.startedAt = Date.now(); }
+                    await firebaseAdmin.database().ref("liveStreams").child(message.streamId).update(patch);
                     wsSend(ws,{type:"ready",clientId:client.id,role:"publisher"});
                 } else {
-                    if (session.status !== "live" || !room.publisher || room.publisher.ws.readyState !== WebSocket.OPEN) {
+                    if (session.status !== "live") throw liveError("This stream is not live right now.", "not-live");
+                    if (!room.publisher || room.publisher.ws.readyState !== WebSocket.OPEN) {
+                        const reconnecting = room.publisherLostAt && Date.now() - room.publisherLostAt < LIVE_PUBLISHER_GRACE_MS;
+                        if (reconnecting) throw liveError("The broadcaster is reconnecting. Retrying in a moment...", "reconnecting");
                         await thovidMarkLiveEnded(message.streamId, "viewer-found-no-publisher");
-                        throw new Error("This stream is not live right now.");
+                        throw liveError("This stream is not live right now.", "not-live");
                     }
-                    if (room.viewers.size >= MAX_LIVE_VIEWERS) throw new Error("This stream has reached its viewer limit.");
+                    if (room.viewers.size >= MAX_LIVE_VIEWERS) throw liveError("This stream has reached its viewer limit.", "full");
                     client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"viewer",streamId:message.streamId,ws};
                     room.viewers.set(client.id,client);
                     wsSend(ws,{type:"ready",clientId:client.id,role:"viewer"});
                     wsSend(room.publisher.ws,{type:"viewer-joined",clientId:client.id});
-                    await updateLiveViewerCount(message.streamId,room);
+                    scheduleViewerCount(message.streamId,room);
                 }
                 clearTimeout(authTimer);
             } catch (error) {
-                wsSend(ws,{type:"error",message:error.message || "Could not join stream."});
+                wsSend(ws,{type:"error",code:error.liveCode || "error",message:error.message || "Could not join stream."});
                 ws.close();
             }
             return;
         }
 
         const room = liveRooms.get(client.streamId);
-        if (!room) return wsSend(ws,{type:"error",message:"The stream has ended."});
+        if (!room) return wsSend(ws,{type:"error",code:"ended",message:"The stream has ended."});
 
         if (message.type === "request-offer" && client.role === "viewer") {
             if (room.publisher) wsSend(room.publisher.ws,{type:"viewer-joined",clientId:client.id});
@@ -3893,10 +4018,12 @@ wss.on("connection", ws => {
         }
 
         if (message.type === "signal" && typeof message.to === "string") {
+            // Viewers always talk to whichever publisher socket is current, so a
+            // publisher reconnect does not drop their ICE/answer messages.
             const target = client.role === "publisher"
                 ? room.viewers.get(message.to)
                 : room.publisher;
-            if (!target || (client.role === "viewer" && message.to !== target.id)) return;
+            if (!target) return;
             if (!message.data || !["offer","answer","ice"].includes(message.data.type)) return;
             wsSend(target.ws,{type:"signal",from:client.id,data:message.data});
             return;
@@ -3913,20 +4040,72 @@ wss.on("connection", ws => {
         if (!client) return;
         const room = liveRooms.get(client.streamId);
         if (!room) return;
-        if (client.role === "publisher" && room.publisher?.id === client.id) {
+        if (client.role === "publisher") {
+            if (room.publisher?.id !== client.id) return; // already replaced by a reconnect
             room.publisher = null;
-            await thovidMarkLiveEnded(client.streamId, "publisher-socket-closed");
+            room.publisherLostAt = Date.now();
+            // Do not end the stream on the first dropped socket. The creator's page
+            // reconnects automatically; only end it if they do not come back.
+            if (room.endTimer) clearTimeout(room.endTimer);
+            const streamId = client.streamId;
+            room.endTimer = setTimeout(() => {
+                const current = liveRooms.get(streamId);
+                if (current === room && !room.publisher) void thovidMarkLiveEnded(streamId, "publisher-grace-expired");
+            }, LIVE_PUBLISHER_GRACE_MS + 1000);
+            for (const viewer of room.viewers.values()) wsSend(viewer.ws,{type:"publisher-reconnecting"});
         } else {
             room.viewers.delete(client.id);
             if (room.publisher) wsSend(room.publisher.ws,{type:"viewer-left",clientId:client.id});
-            await updateLiveViewerCount(client.streamId,room);
-            if (!room.publisher && room.viewers.size === 0) liveRooms.delete(client.streamId);
+            scheduleViewerCount(client.streamId,room);
+            if (!room.publisher && !room.endTimer && room.viewers.size === 0) liveRooms.delete(client.streamId);
         }
     });
 });
 
+// Keep every signaling socket alive through Render's idle timeout and drop
+// the ones whose browser vanished.
+setInterval(() => {
+    for (const ws of wss.clients) {
+        if (ws.isAlive === false) { try { ws.terminate(); } catch {} continue; }
+        ws.isAlive = false;
+        try { ws.ping(); } catch {}
+    }
+}, 25000).unref();
 
+// One batched Firebase write per interval tells every other server (and the
+// directory) that the streams hosted here are really alive.
+setInterval(() => {
+    if (!firebaseAdminReady || !liveRooms.size) return;
+    const now = Date.now();
+    const updates = {};
+    for (const [id, room] of liveRooms) {
+        if (room.publisher?.ws?.readyState === WebSocket.OPEN) updates["liveStreams/" + id + "/heartbeatAt"] = now;
+    }
+    if (Object.keys(updates).length) {
+        firebaseAdmin.database().ref().update(updates)
+            .catch(error => console.warn("Live heartbeat write failed:", error.message));
+    }
+}, LIVE_HEARTBEAT_MS).unref();
 
+// After a restart this server's rooms are gone. Streams it hosted get a grace
+// period to reconnect, then any that never did are ended exactly once.
+if (firebaseAdminReady && process.env.RENDER_EXTERNAL_HOSTNAME) {
+    setTimeout(async () => {
+        try {
+            const myHost = String(process.env.RENDER_EXTERNAL_HOSTNAME).toLowerCase();
+            const snap = await firebaseAdmin.database().ref("liveStreams").orderByChild("status").equalTo("live").get();
+            const rows = snap.val() || {};
+            for (const [id, session] of Object.entries(rows)) {
+                if (hostnameOf(session?.serverBase) !== myHost) continue;
+                const room = liveRooms.get(id);
+                if (room?.publisher?.ws?.readyState === WebSocket.OPEN) continue;
+                await thovidMarkLiveEnded(id, "orphaned-after-restart");
+            }
+        } catch (error) {
+            console.warn("Orphaned live stream scan failed:", error.message);
+        }
+    }, LIVE_PUBLISHER_GRACE_MS + 15000).unref();
+}
 
 server.on("error", (error) => {
     console.error("HTTP SERVER LISTEN ERROR:", error);
