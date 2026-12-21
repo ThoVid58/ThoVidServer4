@@ -146,14 +146,15 @@ function countPendingUploads() {
 }
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-// Wipe leftover temp files from crashed runs at startup.
+// IMPORTANT: Do not delete the upload directory at startup.
+// Render can restart a service while a queued upload is converting or saving.
+// Removing this directory destroyed the only local copy of accepted uploads.
+// Retain interrupted-job files rather than silently throwing them away.
 try {
-    for (const name of fs.readdirSync(UPLOAD_DIR)) {
-        try { fs.rmSync(path.join(UPLOAD_DIR, name), { force: true, recursive: true }); } catch {}
-    }
-    console.log("Cleared leftover temp files from upload directory.");
+    const retained = fs.readdirSync(UPLOAD_DIR);
+    console.log("Retaining upload working files at startup:", retained.length);
 } catch (error) {
-    console.warn("Could not clean upload directory:", error.message);
+    console.warn("Could not inspect upload directory:", error.message);
 }
 
 app.disable("x-powered-by");
