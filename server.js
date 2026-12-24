@@ -951,7 +951,7 @@ app.get("/health", (req, res) => {
     res.json({
         ok: true,
         service: "ThoVid Google Drive Server",
-        mediaCleanupVersion: 2,
+        studioTools:true,mediaCleanupVersion: 2,
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
@@ -1348,6 +1348,87 @@ const partSize=4*1024*1024;
 setInterval(()=>{
 for(const [id,s] of partSessions)if(!s.busy&&Date.now()-s.time>1800000){cleanup(s.path);partSessions.delete(id)}
 },60000).unref();
+app.get("/upload/offset",async(req,res)=>{
+ try{
+ const user=await getBearerUser(req),s=partSessions.get(req.query.id)
+ res.set("Cache-Control","no-store").json({offset:s?.uid===user.uid&&s.size===Number(req.query.size)?s.offset:0})
+ }catch{res.sendStatus(401)}
+})
+app.post("/studio-tools",async(req,res)=>{
+ const fail=(error,status=400)=>res.status(status).json({error})
+ try{
+ const u=await getBearerUser(req).catch(()=>null)
+ if(!u)return fail("Sign in again.",401)
+ const {op,id,message,source,time,seconds,title}=req.body||{},now=Date.now()
+ const db=firebaseAdmin.database(),read=async path=>(await db.ref(path).get()).val()
+ const ok=(data={})=>res.json({success:true,...data})
+ const valid=typeof id==="string"&&/^[\w-]{1,128}$/.test(id)
+ if(op==="appeal"){
+ const note=String(message||"").trim().slice(0,1200)
+ if(!note)return fail("Describe the decision you want reviewed.")
+ const r=await db.ref("reviewRequests/"+u.uid).transaction(old=>old?.pending?undefined:{pending:true,note,created:now})
+ if(!r.committed)return fail("Your appeal is already waiting for review.")
+ return ok()
+ }
+ if(op==="review"||op==="resolve"||op==="recordUnban"){
+ if(!await isAuthorizedMediaDeleter(u))return fail("Moderator access required.",403)
+ if(op==="review"){
+ const [pending,events]=await Promise.all([db.ref("reviewRequests").orderByChild("pending").equalTo(true).limitToFirst(50).get(),db.ref("moderationEvents").limitToLast(50).get()])
+ return ok({pending:pending.val(),events:events.val()})
+ }
+ if(!valid)return fail("Invalid target.")
+ const updates={},action=op==="resolve"?"Appeal answered":"Unban reported"
+ if(op==="resolve"){
+ const reply=String(message||"").trim().slice(0,800)
+ if(!reply||!(await read("reviewRequests/"+id))?.pending)return fail("Enter a response to an open appeal.")
+ updates["reviewRequests/"+id+"/pending"]=false
+ updates["users/"+id+"/notifications/"+db.ref().push().key]={type:"moderation",title:"Appeal response",message:reply,createdAt:now,read:false}
+ }
+ updates["moderationEvents/"+db.ref().push().key]={action,target:id,actor:u.uid,now}
+ await db.ref().update(updates)
+ return ok()
+ }
+ if(!valid)return fail("Invalid ID.")
+ if(op==="watch"){
+ if(!["Home","Channel","Search","Shared link","Suggested","Other"].includes(source)||!Number.isInteger(seconds)||seconds<1||seconds>60)return fail("Invalid sample.")
+ const video=await read("videos/"+id)
+ if(!video||video.banned||video.private||!video.channelId||!/^[-\w]+$/.test(video.channelId))return fail("Video unavailable.")
+ const cid=video.channelId,day=Math.floor(now/86400000)
+ const viewer=db.ref("studioVisits/"+cid+"/"+u.uid)
+ const result=await viewer.transaction(old=>old?.last===day?undefined:{first:old?.first??day,last:day,returning:!!old})
+ const inc=firebaseAdmin.database.ServerValue.increment
+ const root="studioTotals/"+cid+"/",patch={[root+"watched/"+id]:inc(seconds)}
+ if(result.committed&&result.snapshot.val().first<day){
+ const unique=await db.ref("studioReturns/"+cid+"/"+u.uid).transaction(old=>old?undefined:true)
+ if(unique.committed)patch[root+"returning"]=inc(1)
+ }
+ if(req.body.start===true){
+ patch[root+"sources/"+source]=inc(1)
+ patch[root+"plays/"+id]=inc(1)
+ }
+ await db.ref().update(patch)
+ return ok()
+ }
+ const c=await read("channels/"+id)
+ if(!c||c.ownerId!==u.uid)return fail("Choose your own channel.",403)
+ if(op==="duplicate"){
+ const sig=req.body.signature
+ if(!/^[a-f0-9]{64}$/.test(sig))return fail("Invalid file signature.")
+ const matches=await db.ref("videos").orderByChild("fileSignature").equalTo(sig).limitToFirst(32).get()
+ return ok({duplicate:Object.values(matches.val()||{}).some(v=>v.ownerId===u.uid&&!v.terminated&&v.driveFileId)})
+ }
+ if(op==="stats")return ok({stats:await read("studioTotals/"+id)})
+ if(op==="schedule"){
+ if(c.terminated||c.banned)return fail("Channel unavailable.")
+ const name=String(title||"").trim().slice(0,100)
+ if(time!==null&&(!name||!Number.isSafeInteger(time)||time<=now||time>now+31536000000))return fail("Enter a stream title and future date.")
+ await db.ref("siteContent/upcomingStreams/"+id).set(time===null?null:{name,time,channel:String(c.name||"Channel")})
+ return ok()
+ }
+ return fail("Unknown action.")
+ }catch(e){console.warn("Studio tools",e.message);res.status(503).json({error:"Service unavailable. Try again."})}
+})
+
 app.post("/upload/part",async(req,res,next)=>{
 try{req.partUser=(await getBearerUser(req)).uid;next()}catch{res.sendStatus(401)}
 },express.raw({type:"application/octet-stream",limit:partSize}),async(req,res)=>{
@@ -3164,6 +3245,7 @@ app.post(["/moderation/apply-content-action","/v2/moderation/apply-content-actio
             };
         }
 
+        updates["moderationEvents/"+db.ref().push().key]={actor:moderator.uid,action:type+" "+action,target,now};
         await db.ref().update(updates);
         let artworkWarning = "";
         if (type === "channel" && action === "terminate") {
