@@ -1273,11 +1273,11 @@ async function runUploadJob(job) {
 
 const thumbMemory=new Map();
 let resizing=0;
-function smallImage(input,gif,width){
+function smallImage(input,gif,width,fps=10){
 return new Promise((resolve,reject)=>{
 if(resizing>=2)return reject(Error("Image worker busy"));
 resizing++;
-const args=["-v","error","-threads","1","-max_alloc","33554432","-protocol_whitelist","pipe","-f",gif?"gif":"image2pipe","-i","pipe:0","-filter_threads","1","-threads","1","-vf",(gif?"fps=10,":"")+"scale=min(iw\\,"+width+"):min(ih\\,"+width+"):force_original_aspect_ratio=decrease",...(gif?["-t","8","-loop","0","-f","gif"]:["-frames:v","1","-q:v","5","-f","mjpeg"]),"pipe:1"];
+const args=["-v","error","-threads","1","-max_alloc","33554432","-protocol_whitelist","pipe","-f",gif?"gif":"image2pipe","-i","pipe:0","-filter_threads","1","-threads","1","-vf",(gif?"fps="+fps+",":"")+"scale=min(iw\\,"+width+"):min(ih\\,"+width+"):force_original_aspect_ratio=decrease",...(gif?["-t","8","-loop","0","-f","gif"]:["-frames:v","1","-q:v","5","-f","mjpeg"]),"pipe:1"];
 const p=spawn(ffmpegPath,args,{stdio:["pipe","pipe","ignore"],timeout:15000});
 const data=[];let bytes=0;
 p.stdout.on("data",buf=>{bytes+=buf.length;if(bytes>524288)p.kill("SIGKILL");else data.push(buf)});
@@ -1293,14 +1293,14 @@ try{await getBearerUser(req);next()}catch{res.sendStatus(401)}
 try{
 if(!Buffer.isBuffer(req.body)||req.body.length<10||req.body.readUInt16LE(6)>1920||req.body.readUInt16LE(8)>1920)return res.sendStatus(400);
 let out;
-for(const width of [240,140,96]){
-try{out=await smallImage(req.body,true,width)}
+for(const [width,fps] of [[180,10],[112,7],[76,5],[48,4]]){
+try{out=await smallImage(req.body,true,width,fps)}
 catch(error){if(error.message==="Image too large")continue;throw error}
-if(out.length<=180000)break;
+if(out.length<=150000)break;
 }
-if(!out||out.length>180000)return res.sendStatus(413);
+if(!out||out.length>150000)return res.status(422).json({error:"Could not shrink this GIF. Try a shorter animation."});
 res.json({image:"data:image/gif;base64,"+out.toString("base64")});
-}catch{res.sendStatus(422)}
+}catch(error){if(error.message==="Image worker busy")return res.sendStatus(503);res.status(422).json({error:"Could not read this GIF."})}
 });
 
 // Mirror small card fields only when the corresponding RTDB feed is enabled.
@@ -1732,7 +1732,7 @@ app.get(
 
             const width=[240,480,800].includes(Number(req.query.w))?Number(req.query.w):0;
 const cacheKey=fileId+"-"+width;
-if(width&&thumbMemory.has(cacheKey))return res.set("Cache-Control","public, max-age=86400").type("image/jpeg").send(thumbMemory.get(cacheKey));
+if(width&&thumbMemory.has(cacheKey))return res.set("Cache-Control","public, max-age=2592000, immutable").type("image/jpeg").send(thumbMemory.get(cacheKey));
 const d = await getDrive();
 
             const meta = await d.files.get({
