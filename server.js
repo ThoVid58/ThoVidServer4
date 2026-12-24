@@ -969,6 +969,7 @@ app.get("/health", (req, res) => {
         playbackMode: "range-proxy",
         playbackBandwidth: "requested byte ranges only",
         uploadPipeline: "v2-accept-then-process",
+        playerAdsV2: true,
         liveStreamingEnabled: firebaseAdminReady,
         googleDriveConfigured: !!(process.env.GOOGLE_OAUTH_CLIENT_JSON && process.env.GOOGLE_OAUTH_TOKEN_JSON) || (fs.existsSync(CREDENTIALS_PATH) && fs.existsSync(TOKEN_PATH)),
         cors: "enabled"
@@ -2149,11 +2150,13 @@ app.post("/thovid-ads/request", async (req,res) => {
         if(!/^[A-Za-z0-9_-]{1,128}$/.test(videoId)||!priceByHours[hours])return res.status(400).json({success:false,error:"Choose a valid video and promotion duration."});
         const db=firebaseAdmin.database(),video=(await db.ref("videos/"+videoId).get()).val();
         if(!video||String(video.ownerId||"")!==String(user.uid)||video.terminated)return res.status(403).json({success:false,error:"You can only promote your own published videos."});
-        const id=crypto.randomUUID().replace(/-/g,""),now=Date.now();
+        const operation=String(req.body.operationId||"");
+const id=/^[a-f0-9-]{36}$/i.test(operation)?crypto.createHash("sha256").update(user.uid+":"+operation).digest("hex").slice(0,32):crypto.randomUUID().replace(/-/g,""),now=Date.now();
         const inPlayer=req.body.inPlayer===true;
 if(inPlayer)await verifyAdClip(video);
 const delay=inPlayer&&req.body.delay===15?15:0;
-await db.ref("thovidAdRequests/"+id).set({videoId,videoTitle:String(video.title||"Untitled").slice(0,150),ownerId:user.uid,email:String(user.email||""),channelName:String(video.channelName||""),hours,priceCad:(priceByHours[hours]*100+(delay?20:0))/100,inPlayer,delay,status:"PENDING_PAYMENT",createdAt:now});
+const entry={videoId,videoTitle:String(video.title||"Untitled").slice(0,150),ownerId:user.uid,email:String(user.email||""),channelName:String(video.channelName||""),hours,priceCad:(priceByHours[hours]*100+(delay?20:0))/100,inPlayer,delay,status:"PENDING_PAYMENT",createdAt:now};
+await db.ref("thovidAdRequests/"+id).transaction(old=>old||entry);
         return res.status(201).json({success:true,requestId:id,message:"Ad request submitted. It will begin after your mailed payment is received and verified."});
     }catch(error){return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not submit ad request."});}
 });
@@ -2216,14 +2219,15 @@ async function activateThoVidAd(videoId,hours,requestId,adminUid){
     const db=firebaseAdmin.database(),video=(await db.ref("videos/"+videoId).get()).val();if(!video||video.terminated||video.banned)throw new Error("Video not found or unavailable.");
     const channelId=String(video.channelId||"");
     if(channelId){const channel=(await db.ref("channels/"+channelId).get()).val();if(!channel||channel.terminated||channel.banned)throw new Error("The video's channel is unavailable.");}
-    const now=Date.now(),id=crypto.randomUUID().replace(/-/g,"");
+    const now=Date.now(),id=requestId||crypto.randomUUID().replace(/-/g,"");
     const request=requestId?(await db.ref("thovidAdRequests/"+requestId).get()).val():null;
 const inPlayer=request?.inPlayer===true;
 if(inPlayer)await verifyAdClip(video);
 const delay=inPlayer&&request.delay===15?15:0;
 const ad={videoId,inPlayer,delay,channelId,title:String(video.title||"Untitled").slice(0,150),ownerId:String(video.ownerId||""),hours,priceCad:(priceByHours[hours]*100+(delay?20:0))/100,active:true,startedAt:now,expiresAt:now+hours*60*60*1000,activatedBy:adminUid,requestId:requestId||""};
-    await db.ref("siteContent/thovidAds/"+id).set(ad);
-    if(requestId)await db.ref("thovidAdRequests/"+requestId).update({status:"ACTIVE",adId:id,expiresAt:ad.expiresAt,activatedAt:now,activatedBy:adminUid});
+    const saved=await db.ref("siteContent/thovidAds/"+id).transaction(old=>old||ad);
+Object.assign(ad,saved.snapshot.val());
+    if(requestId)await db.ref("thovidAdRequests/"+requestId).update({status:"ACTIVE",adId:id,expiresAt:ad.expiresAt,activatedAt:ad.startedAt,activatedBy:adminUid});
     return ad;
 }
 app.post("/thovid-ads/admin-activate",async(req,res)=>{
