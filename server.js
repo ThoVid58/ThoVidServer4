@@ -970,6 +970,7 @@ app.get("/health", (req, res) => {
         playbackBandwidth: "requested byte ranges only",
         uploadPipeline: "v2-accept-then-process",
         playerAdsV2: true,
+        live240p: !!ffmpegPath && !lowStreamBusy && !encodeBusy && !activeLiveRenders,
         liveStreamingEnabled: firebaseAdminReady,
         googleDriveConfigured: !!(process.env.GOOGLE_OAUTH_CLIENT_JSON && process.env.GOOGLE_OAUTH_TOKEN_JSON) || (fs.existsSync(CREDENTIALS_PATH) && fs.existsSync(TOKEN_PATH)),
         cors: "enabled"
@@ -1125,7 +1126,6 @@ function buildUploadResult({ uploadId, baseUrl, videoMeta, videoName, thumbnailF
         previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
         streamUrl: `${baseUrl}/stream/${fileId}`,
         playbackQuality: "original",
-        lowQualityFileId: null,
         thumbnailFileId,
         thumbnailDriveUrl: thumbnailFileId
             ? `https://drive.google.com/file/d/${thumbnailFileId}/view`
@@ -1243,18 +1243,6 @@ async function processUploadJob(job) {
     if (thumbnailFileId) await makePublic(thumbnailFileId);
 
     const result=buildUploadResult({uploadId,baseUrl,videoMeta,videoName,thumbnailFileId,storedVideoSize,dimensions});
-    if(job.dataSaver&&paths.converted&&dimensions.height>240){
-        const small=paths.converted+".240.mp4";
-        try{
-            await withEncodeLock(()=>runFfmpeg(["-y","-i",paths.converted,"-map","0:v:0","-map","0:a:0?","-vf","scale=426:240:force_original_aspect_ratio=decrease:force_divisible_by=2","-c:v","libx264","-preset","veryfast","-b:v","300k","-pix_fmt","yuv420p","-c:a","aac","-b:a","64k","-movflags","+faststart",small],small,"Data Saver"));
-            if(fs.statSync(small).size<storedVideoSize){
-                const variant=await d.files.create({requestBody:{name:"240p-"+videoName,parents:[folderId]},media:{mimeType:"video/mp4",body:fs.createReadStream(small)},fields:"id"});
-                await d.files.update({fileId:videoMeta.id,requestBody:{appProperties:{thovid240pId:variant.data.id}}});
-                await makePublic(variant.data.id);
-                result.lowQualityFileId=variant.data.id;
-            }
-        }catch(e){console.warn("Optional 240p export skipped",e.message)}finally{cleanup(small)}
-    }
     return result;
 }
 
@@ -1292,7 +1280,7 @@ const args=["-v","error","-threads","1","-max_alloc","33554432","-protocol_white
 const p=spawn(ffmpegPath,args,{stdio:["pipe","pipe","ignore"],timeout:15000});
 const data=[];let bytes=0;
 p.stdout.on("data",buf=>{bytes+=buf.length;if(bytes>524288)p.kill("SIGKILL");else data.push(buf)});
-p.on("error",reject);p.on("close",code=>{resizing--;if(code||!bytes||bytes>524288)reject(Error("Image conversion failed"));else resolve(Buffer.concat(data))});
+p.on("error",reject);p.on("close",code=>{resizing--;if(bytes>524288)reject(Error("Image too large"));else if(code||!bytes)reject(Error("Image conversion failed"));else resolve(Buffer.concat(data))});
 p.stdin.on("error",()=>{});
 if(Buffer.isBuffer(input))p.stdin.end(input);
 else{input.on("error",()=>p.kill());p.on("close",()=>input.destroy());input.pipe(p.stdin)}
@@ -1303,9 +1291,13 @@ try{await getBearerUser(req);next()}catch{res.sendStatus(401)}
 },express.raw({type:"image/gif",limit:"3mb"}),async(req,res)=>{
 try{
 if(!Buffer.isBuffer(req.body)||req.body.length<10||req.body.readUInt16LE(6)>1920||req.body.readUInt16LE(8)>1920)return res.sendStatus(400);
-let out=await smallImage(req.body,true,240);
-if(out.length>180000)out=await smallImage(req.body,true,140);
-if(out.length>180000)return res.sendStatus(413);
+let out;
+for(const width of [240,140,96]){
+try{out=await smallImage(req.body,true,width)}
+catch(error){if(error.message==="Image too large")continue;throw error}
+if(out.length<=180000)break;
+}
+if(!out||out.length>180000)return res.sendStatus(413);
 res.json({image:"data:image/gif;base64,"+out.toString("base64")});
 }catch{res.sendStatus(422)}
 });
@@ -1466,7 +1458,6 @@ app.post(
         const job = {
             uploadId,
             baseUrl: requestBaseUrl(req),
-            dataSaver:req.body?.dataSaver==="1",
             name: String(req.body?.name || videoFile.originalname || "ThoVid-video").slice(0, 240),
             thumbnailName: String(req.body?.thumbnailName || thumbnailFile?.originalname || "thumbnail.jpg"),
             thumbnailMime: thumbnailFile?.mimetype || "image/jpeg",
@@ -1983,7 +1974,66 @@ app.post("/premium/stream-ticket", async (req, res) => {
     }
 });
 
-async function handleDriveStream(req, res, headOnly = false) {
+// One on-demand encoder per process. No temporary files or Drive writes.
+let lowStreamBusy = false;
+async function streamLow(req, res, drive, fileId) {
+    res.set({"Cache-Control":"private, no-store","Accept-Ranges":"none","Content-Type":"video/mp4"});
+    if (req.method === "HEAD") return res.end();
+    if (lowStreamBusy || encodeBusy || activeLiveRenders || !ffmpegPath) return res.status(503).end();
+    if (req.aborted || res.destroyed) return;
+    lowStreamBusy = true;
+    const controller = new AbortController();
+    let source, child, timeout;
+    const stop = () => {
+        controller.abort();
+        source?.destroy();
+        if (child && child.exitCode === null && !child.killed) child.kill("SIGKILL");
+    };
+    const fail = () => {
+        stop();
+        if (!res.destroyed && !res.writableEnded) {
+            if (res.headersSent) res.destroy();
+            else res.status(502).end();
+        }
+    };
+    res.once("close", stop);
+    try {
+        timeout = setTimeout(fail, 15000);
+        source = (await drive.files.get({fileId,alt:"media"},{responseType:"stream",signal:controller.signal})).data;
+        if (controller.signal.aborted) return;
+        source.once("error", fail);
+        child = spawn(ffmpegPath, [
+            "-hide_banner","-loglevel","error","-nostdin","-threads","1","-filter_threads","1",
+            "-protocol_whitelist","pipe","-f","mov","-i","pipe:0","-map","0:v:0","-map","0:a:0?","-sn","-dn",
+            "-vf","fps=24,scale=426:240:force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:v","libx264","-threads","1","-preset","ultrafast","-tune","zerolatency","-pix_fmt","yuv420p",
+            "-b:v","300k","-maxrate","400k","-bufsize","600k","-g","48","-c:a","aac","-b:a","64k","-ac","2",
+            "-movflags","+frag_keyframe+empty_moov+default_base_moof","-f","mp4","pipe:1"
+        ], {stdio:["pipe","pipe","ignore"]});
+        await new Promise(resolve => {
+            child.once("error",fail);
+            child.once("close",code=>{
+                if (code !== 0 || !res.headersSent) fail();
+                else if (!res.destroyed) res.end();
+                resolve();
+            });
+            child.stdin.on("error",fail);
+            child.stdout.on("error",fail);
+            child.stdout.once("data",()=>clearTimeout(timeout));
+            child.stdout.pipe(res,{end:false});
+            source.pipe(child.stdin);
+        });
+    } catch (error) {
+        fail();
+    } finally {
+        clearTimeout(timeout);
+        res.off("close",stop);
+        stop();
+        lowStreamBusy = false;
+    }
+}
+
+async function handleDriveStream(req, res, headOnly = false, low = false) {
     let upstream = null;
     try {
         const fileId = String(req.params.fileId || "").trim();
@@ -2012,6 +2062,10 @@ async function handleDriveStream(req, res, headOnly = false) {
 
         const d = await getDrive();
         const meta = await getCachedDriveMetadata(d, fileId);
+        if (low) {
+            if (!videoRecord || videoRecord.banned || meta.mimeType !== "video/mp4") return res.status(404).end();
+            return await streamLow(req,res,d,fileId);
+        }
         const range = parseSingleByteRange(req.headers.range, meta.size);
 
         if (range?.invalid) {
@@ -2129,6 +2183,7 @@ app.get("/debug/stream/:fileId", async (req, res) => {
     res.json(report);
 });
 
+app.get("/stream-low/:fileId", (req,res) => handleDriveStream(req,res,false,true));
 app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
 app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
 
@@ -3305,7 +3360,7 @@ app.post("/moderation/delete-terminated-account", async (req,res) => {
         }
 
         for (const [reportId,report] of Object.entries(reports)) {
-            if (ownedVideoIds.has(String(report?.videoId || "")) ||
+            if (report?.channelId === channelId || ownedVideoIds.has(String(report?.videoId || "")) ||
                 report?.uid === ownerUid || report?.userId === ownerUid ||
                 report?.reporterUid === ownerUid) {
                 updates["videoReports/"+reportId] = null;
