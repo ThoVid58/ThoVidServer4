@@ -951,6 +951,7 @@ app.get("/health", (req, res) => {
     res.json({
         ok: true,
         service: "ThoVid Google Drive Server",
+        mediaCleanupVersion: 2,
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
@@ -1514,14 +1515,15 @@ async function isAuthorizedMediaDeleter(user) {
 
 async function verifyOwnedVideoFile(req, fileId, requestedVideoId = "") {
     const user = await getBearerUser(req);
-    const snap = await firebaseAdmin.database().ref("videos").get();
     const key = String(requestedVideoId || "").trim();
+    if (key && /[.#$\[\]\/]/.test(key)) throw Object.assign(Error("Invalid video key."),{httpStatus:400});
+    const snap = await firebaseAdmin.database().ref(key?"videos/"+key:"videos").get();
     let entry = null;
-    if (key && !/[.#$\[\]\/]/.test(key)) {
-        const keyedVideo = snap.child(key).val();
+    if (key) {
+        const keyedVideo = snap.val();
         if (keyedVideo && String(keyedVideo.driveFileId || "") === fileId) entry = [key, keyedVideo];
     }
-    if (!entry) {
+    if (!key) {
         entry = Object.entries(snap.val() || {}).find(([, v]) => v && String(v.driveFileId || "") === fileId) || null;
     }
     if (!entry) {
@@ -1547,127 +1549,64 @@ function hostedByThisServer(video, req) {
     } catch { return false; }
 }
 
-async function removeDriveFile(d, fileId) {
-    if (!validFileId(fileId)) return false;
+// Drive also returns 404 for inaccessible files. Only a successful DELETE
+// recorded by the Admin SDK permits a later server to skip that file.
+function deletionReceipt(fileId) {
+    if (!validFileId(fileId)) throw Error("Invalid Drive asset ID.");
+    return firebaseAdmin.database().ref("driveDeletionReceipts/"+fileId);
+}
+async function deleteVerified(d, fileId, accepts) {
+    const receipt = deletionReceipt(fileId);
+    if ((await receipt.get()).val() === true) return;
     try {
-        await d.files.delete({ fileId });
-        return true;
+        const meta = (await d.files.get({fileId,fields:"id,parents,mimeType,appProperties,ownedByMe"})).data;
+        if (!meta.ownedByMe || !accepts(meta)) throw Error("Drive asset ownership could not be verified.");
+        await d.files.delete({fileId});
+        await receipt.set(true);
     } catch (error) {
-        if (statusOf(error) === 404) return true;
+        if ((await receipt.get()).val() === true) return;
+        if ([403,404].includes(statusOf(error))) throw Error("This server cannot access the Drive file. Try another server.");
         throw error;
     }
 }
-
-// Every upload gets its own Drive folder. Remove its video, thumbnail,
-// optional low-quality copy, any other files inside that upload folder,
-// and finally the now-empty folder.
 async function deleteDriveAssetsForVideo(video) {
     const fileId = String(video?.driveFileId || "").trim();
-    if (!validFileId(fileId)) {
-        throw new Error("This video has no valid Google Drive file ID.");
-    }
-
+    const receipt = deletionReceipt(fileId);
+    const result = {success:true,videoDeleted:true,thumbnailDeleted:true,fileId};
+    if ((await receipt.get()).val() === true) return result;
     const d = await getDrive();
-    let meta = null;
-    try {
-        meta = (await d.files.get({
-            fileId,
-            fields: "id,parents,appProperties"
-        })).data;
-    } catch (error) {
-        if (statusOf(error) !== 404) throw error;
+    const meta = (await d.files.get({fileId,fields:"id,parents,appProperties,mimeType,ownedByMe"})).data;
+    const uploadId = meta.appProperties?.thovidUploadId;
+    if (!meta.ownedByMe || !meta.mimeType?.startsWith("video/") || !uploadId) {
+        throw Error("This server cannot verify the ThoVid upload.");
     }
-
-    const folderId = meta?.parents?.[0] || null;
-    const uploadId = meta?.appProperties?.thovidUploadId || null;
-    const lowQualityId = meta?.appProperties?.thovid240pId || null;
-    const thumbnailIds = new Set();
-
-    const storedThumbnailId = String(video.thumbnailFileId || "").trim();
-    if (validFileId(storedThumbnailId)) thumbnailIds.add(storedThumbnailId);
-
-    if (uploadId) {
-        const matches = await findByAppProperty("thovidThumbnailFor", uploadId);
-        for (const file of matches) {
-            if (file.id && file.mimeType !== "application/vnd.google-apps.folder") {
-                thumbnailIds.add(file.id);
-            }
+    const thumbnails = new Set();
+    if (video.thumbnailFileId) thumbnails.add(video.thumbnailFileId);
+    for (const match of await findByAppProperty("thovidThumbnailFor",uploadId)) thumbnails.add(match.id);
+    for (const id of thumbnails) {
+        await deleteVerified(d,id,m=>m.appProperties?.thovidThumbnailFor===uploadId);
+    }
+    const low = meta.appProperties.thovid240pId;
+    if (low && low !== fileId) await deleteVerified(d,low,m=>m.mimeType?.startsWith("video/"));
+    const folderId = meta.parents?.[0];
+    let dedicated=false;
+    if (folderId) {
+        const folder=(await d.files.get({fileId:folderId,fields:"mimeType,appProperties,ownedByMe"})).data;
+        dedicated=folder.ownedByMe && folder.mimeType==="application/vnd.google-apps.folder" &&
+            folder.appProperties?.thovidUploadId===uploadId;
+    }
+    await deleteVerified(d,fileId,m=>m.appProperties?.thovidUploadId===uploadId);
+    if (dedicated) {
+        const rest=await d.files.list({q:"'"+folderId+"' in parents",fields:"files(id)",pageSize:1});
+        if (!rest.data.files?.length) {
+            await deleteVerified(d,folderId,m=>m.appProperties?.thovidUploadId===uploadId);
+            result.folderDeleted=true;
         }
     }
-
-    if (lowQualityId && validFileId(lowQualityId) && lowQualityId !== fileId) {
-        await removeDriveFile(d, lowQualityId);
-    }
-
-    await removeDriveFile(d, fileId);
-
-    for (const thumbnailId of thumbnailIds) {
-        if (thumbnailId !== fileId) await removeDriveFile(d, thumbnailId);
-    }
-
-    let folderDeleted = false;
-    let extraFilesDeleted = 0;
-
-    if (folderId && validFileId(folderId)) {
-        let folderMeta = null;
-        try {
-            folderMeta = (await d.files.get({
-                fileId: folderId,
-                fields: "id,mimeType,appProperties"
-            })).data;
-        } catch (error) {
-            if (statusOf(error) !== 404) throw error;
-        }
-
-        // The upload folder is uniquely tagged by the same upload ID.
-        // For legacy folders without tags, only remove it if it is empty.
-        const isOurUploadFolder =
-            folderMeta?.mimeType === "application/vnd.google-apps.folder" &&
-            uploadId &&
-            folderMeta?.appProperties?.thovidUploadId === uploadId;
-
-        if (isOurUploadFolder) {
-            let pageToken;
-            do {
-                const children = await d.files.list({
-                    q: `'${folderId}' in parents and trashed=false`,
-                    spaces: "drive",
-                    fields: "nextPageToken,files(id)",
-                    pageSize: 100,
-                    pageToken
-                });
-                for (const child of children.data.files || []) {
-                    await removeDriveFile(d, child.id);
-                    extraFilesDeleted++;
-                }
-                pageToken = children.data.nextPageToken;
-            } while (pageToken);
-        }
-
-        const remaining = await d.files.list({
-            q: `'${folderId}' in parents and trashed=false`,
-            spaces: "drive",
-            fields: "files(id)",
-            pageSize: 1
-        });
-
-        if (!(remaining.data.files || []).length) {
-            await removeDriveFile(d, folderId);
-            folderDeleted = true;
-        }
-    }
-
-    return {
-        success: true,
-        videoDeleted: true,
-        thumbnailDeleted: true,
-        folderDeleted,
-        extraFilesDeleted,
-        fileId
-    };
+    return result;
 }
 
-app.delete("/delete/:fileId", async (req, res) => {
+app.delete(["/delete/:fileId","/v2/delete/:fileId"], async (req, res) => {
     try {
         const fileId = String(req.params.fileId || "").trim();
         if (!validFileId(fileId)) {
@@ -1676,6 +1615,13 @@ app.delete("/delete/:fileId", async (req, res) => {
 
         const { video, videoId, isModerator } = await verifyOwnedVideoFile(req, fileId, req.query.videoId);
         const result = await deleteDriveAssetsForVideo(video);
+        if (req.path.startsWith("/v2/")) {
+            const db=firebaseAdmin.database();
+            const current=(await db.ref("videos/"+videoId).get()).val();
+            if (current && current.driveFileId!==fileId) return res.status(409).json({success:false,error:"Video changed. Refresh and retry."});
+            await db.ref().update({["videos/"+videoId]:null,["videoComments/"+videoId]:null});
+            result.recordDeleted=true;
+        }
 
         res.set("Cache-Control", "no-store").json({
             ...result,
@@ -2649,25 +2595,75 @@ async function getChannelArtworkFolder(channelId, username) {
     });
     return created.data.id;
 }
-async function deleteChannelArtwork(channelId, channel = {}) {
-    const d = await getDrive();
-    const ids = new Set([channel.profilePicDriveFileId,channel.bannerDriveFileId].filter(validFileId));
-    const folders = await d.files.list({
-        q:`appProperties has { key='thovidChannelId' and value='${channelId}' } and mimeType='${CHANNEL_ARTWORK_FOLDER_MIME}' and trashed=false`,
-        spaces:"drive",fields:"files(id)",pageSize:20
-    });
-    for (const folder of folders.data.files || []) {
-        const children = await d.files.list({q:`'${folder.id}' in parents and trashed=false`,
-            spaces:"drive",fields:"files(id)",pageSize:100});
-        for (const child of children.data.files || []) ids.add(child.id);
-        ids.add(folder.id);
+function artworkId(channel,kind) {
+    const field=kind==="profile"?"profilePic":"banner";
+    if (channel[field+"DriveFileId"]) return channel[field+"DriveFileId"];
+    const url=channel[field] || (kind==="profile"?channel.profilePicture||channel.avatar:channel.bannerUrl);
+    if (!url || !/^https?:\/\/drive\.google\.com\//i.test(url)) return null;
+    const parsed=new URL(url);
+    const id=parsed.searchParams.get("id") || parsed.pathname.match(/\/d\/([\w-]+)/)?.[1];
+    if (!validFileId(id)) throw Error("Cannot verify the saved Drive artwork URL.");
+    return id;
+}
+async function removeArtworkFile(channelId,fileId,kind) {
+    if (!fileId) return;
+    await deleteVerified(await getDrive(),fileId,m=>m.appProperties?.thovidChannelId===channelId &&
+        (kind ? m.appProperties.thovidArtworkType===kind : ["profile","banner"].includes(m.appProperties.thovidArtworkType)));
+}
+async function deleteChannelArtwork(channelId,channel={}) {
+    if (!/^[\w-]{1,128}$/.test(channelId)) throw Error("Invalid channel ID.");
+    const errors=[];
+    for (const kind of ["profile","banner"]) {
+        try { await removeArtworkFile(channelId,artworkId(channel,kind),kind); }
+        catch(error) { errors.push(error); }
     }
-    for (const id of ids) {
-        try { await d.files.delete({fileId:id}); }
-        catch (error) { if (statusOf(error) !== 404) throw error; }
+    const d=await getDrive();
+    const matches=[];
+    let pageToken;
+    do {
+        const page=await d.files.list({q:"appProperties has { key='thovidChannelId' and value='"+channelId+"' } and trashed=false",
+            fields:"nextPageToken,files(id,appProperties)",pageSize:100,pageToken});
+        matches.push(...(page.data.files||[]));
+        pageToken=page.data.nextPageToken;
+    } while(pageToken);
+    for (const item of matches) {
+        if (item.appProperties?.thovidArtworkType) await removeArtworkFile(channelId,item.id);
+    }
+    if (errors.length) throw errors[0];
+    for (const folder of matches.filter(m=>m.appProperties?.thovidChannelArtworkFolder==="1")) {
+        const rest=await d.files.list({q:"'"+folder.id+"' in parents",fields:"files(id)",pageSize:1});
+        if (!rest.data.files?.length) await deleteVerified(d,folder.id,m=>m.appProperties?.thovidChannelId===channelId && m.appProperties.thovidChannelArtworkFolder==="1");
     }
 }
-app.post("/profile/upload-artwork", channelArtworkUpload.single("image"), async (req,res) => {
+app.post("/v2/profile/remove-artwork",async(req,res)=>{
+    try {
+        const user=await getBearerUser(req);
+        const {channelId,kind}=req.body||{};
+        if (typeof channelId!=="string" || !/^[\w-]{1,128}$/.test(channelId) || !["profile","banner","both"].includes(kind))
+            return res.status(400).json({success:false,error:"Invalid channel or artwork type."});
+        const channelRef=firebaseAdmin.database().ref("channels/"+channelId);
+        const channel=(await channelRef.get()).val();
+        if (!channel || channel.ownerId!==user.uid) return res.status(403).json({success:false,error:"Only the channel owner can remove artwork."});
+        if (kind==="both") {
+            requireRecentSignIn(user);
+            if (!channel.parentChannelId) return res.status(400).json({success:false,error:"Choose an extra channel."});
+            await deleteChannelArtwork(channelId,channel);
+        } else await removeArtworkFile(channelId,artworkId(channel,kind),kind);
+        const change=await channelRef.transaction(current=>{
+            if (!current || current.ownerId!==user.uid) return;
+            for (const type of kind==="both"?["profile","banner"]:[kind]) {
+                const field=type==="profile"?"profilePic":"banner";
+                if (artworkId(current,type)!==artworkId(channel,type) || current[field]!==channel[field]) return;
+                delete current[field];delete current[field+"DriveFileId"];delete current[field+"DriveFolderId"];
+                if(type==="profile"){delete current.profilePicture;delete current.avatar;}else delete current.bannerUrl;
+            }
+            return current;
+        });
+        if (!change.committed) return res.status(409).json({success:false,error:"Channel changed. Refresh and retry."});
+        return res.json({success:true,deleted:true});
+    } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message}); }
+});
+app.post(["/profile/upload-artwork","/v2/profile/upload-artwork"], channelArtworkUpload.single("image"), async (req,res) => {
     let newFileId = null;
     try {
         const user = await getBearerUser(req);
@@ -2707,19 +2703,25 @@ app.post("/profile/upload-artwork", channelArtworkUpload.single("image"), async 
         const imageUrl = "https://drive.google.com/thumbnail?id=" + encodeURIComponent(newFileId) + "&sz=" + (kind === "profile" ? "w512-h512" : "w1600-h600");
         const fileField = kind === "profile" ? "profilePicDriveFileId" : "bannerDriveFileId";
         const urlField = kind === "profile" ? "profilePic" : "banner";
-        const previousFileId = channel[fileField];
-        await channelRef.update({[urlField]:imageUrl,[fileField]:newFileId,
-            [kind === "profile" ? "profilePicDriveFolderId" : "bannerDriveFolderId"]:folderId});
+        const previousFileId = artworkId(channel,kind);
+        let cleanupPending=false;
+        const saved=await channelRef.transaction(current=>{
+            if (!current || current.ownerId!==user.uid || current.terminated ||
+                (current.banned && Number(current.ban?.expiresAt)>Date.now()) ||
+                artworkId(current,kind)!==previousFileId) return;
+            return {...current,[urlField]:imageUrl,[fileField]:newFileId,[urlField+"DriveFolderId"]:folderId};
+        });
+        if (!saved.committed) throw Object.assign(Error("Channel changed. Refresh and retry."),{httpStatus:409});
         if (previousFileId && previousFileId !== newFileId) {
-            try { await d.files.delete({fileId:previousFileId}); }
+            try { await removeArtworkFile(channelId,previousFileId,kind); }
             catch (deleteError) {
-                if (statusOf(deleteError) !== 404) {
-                    console.warn("Previous channel artwork cleanup pending:",deleteError.message);
-                    await firebaseAdmin.database().ref("artworkCleanupQueue").push({fileId:previousFileId,channelId:channelRef.key,createdAt:Date.now()}).catch(error=>console.error("Could not persist artwork cleanup:",error.message));
-                }
+                cleanupPending=true;
+                console.warn("Previous artwork cleanup pending:",deleteError.message);
+                await db.ref("artworkCleanupQueueV2").push({fileId:previousFileId,channelId,kind,createdAt:Date.now()})
+                    .catch(error=>console.error("Could not persist artwork cleanup:",error.message));
             }
         }
-        return res.json({success:true,kind,url:imageUrl,fileName,folderName:username,message:kind==="profile"?"Profile picture updated.":"Channel banner updated."});
+        return res.json({success:true,cleanupPending,kind,url:imageUrl,fileName,folderName:username,message:kind==="profile"?"Profile picture updated.":"Channel banner updated."});
     } catch(error) {
         if (newFileId) try { await (await getDrive()).files.delete({fileId:newFileId}); } catch {}
         console.error("CHANNEL ARTWORK UPLOAD ERROR:",error.message);
@@ -2730,7 +2732,7 @@ app.post("/profile/upload-artwork", channelArtworkUpload.single("image"), async 
 });
 // Moderator-only cleanup used immediately after a channel is terminated. It
 // removes the channel's profile/banner folder but deliberately leaves video media intact.
-app.post("/moderation/cleanup-terminated-channel-artwork", async (req,res) => {
+app.post(["/moderation/cleanup-terminated-channel-artwork","/v2/moderation/cleanup-terminated-channel-artwork"], async (req,res) => {
     try {
         const moderator = await getBearerUser(req);
         if (!(await isAuthorizedMediaDeleter(moderator)))
@@ -3051,44 +3053,7 @@ function requireRecentSignIn(user) {
     }
 }
 
-async function removeOwnedDriveVideo(d, video) {
-    const fileId = String(video.driveFileId || "");
-    if (!validFileId(fileId)) throw Error("Invalid Drive video ID in account.");
-    let folderId = null, uploadId = null, lowId = null;
-    try {
-        const meta = (await d.files.get({fileId,fields:"id,parents,appProperties"})).data;
-        folderId = meta.parents?.[0] || null;
-        uploadId = meta.appProperties?.thovidUploadId || null;
-        lowId = meta.appProperties?.thovid240pId || null;
-    } catch (e) { if (statusOf(e) !== 404) throw e; }
-    let thumb = String(video.thumbnailFileId || "");
-    const thumbnailIds = new Set();
-    if (thumb && validFileId(thumb)) thumbnailIds.add(thumb);
-    if (uploadId) {
-        for (const match of await findByAppProperty("thovidThumbnailFor", uploadId)) {
-            if (validFileId(match.id)) thumbnailIds.add(match.id);
-        }
-    }
-    const removeDriveFile = async id => {
-        if (!id || !validFileId(id)) return;
-        try { await d.files.delete({fileId:id}); }
-        catch (e) { if (statusOf(e) !== 404) throw e; }
-    };
-    for (const id of thumbnailIds) await removeDriveFile(id);
-    await removeDriveFile(lowId);
-    await removeDriveFile(fileId);
-    if (folderId) {
-        const rest = await d.files.list({
-            q:`'${folderId}' in parents and trashed=false`,
-            fields:"nextPageToken,files(id)",pageSize:1
-        });
-        if (!rest.data.files?.length) await removeDriveFile(folderId);
-    }
-}
-
-// Authenticated server-side moderation action. This avoids partial browser writes
-// being rejected by Realtime Database rules on related records.
-app.post("/moderation/apply-content-action", async (req, res) => {
+app.post(["/moderation/apply-content-action","/v2/moderation/apply-content-action"], async (req, res) => {
     try {
         if (!firebaseAdminReady) {
             return res.status(503).json({success:false,error:"Firebase Admin is not configured on this server."});
@@ -3124,7 +3089,8 @@ app.post("/moderation/apply-content-action", async (req, res) => {
         const updates = {};
         let matchedVideos = 0;
         if (type === "video") {
-            if (item.driveFileId) await deleteDriveAssetsForVideo(item);
+            if (!item.driveFileId) throw Error("Missing Drive file ID. Video kept for review.");
+            await deleteDriveAssetsForVideo(item);
             updates["videos/" + target] = null;
             updates["videoComments/" + target] = null;
             const reportsSnap = await db.ref("videoReports").get();
@@ -3221,7 +3187,7 @@ app.post("/moderation/apply-content-action", async (req, res) => {
 // Moderator-only permanent removal for a terminated ThoVid account.
 // This runs on the currently active server and cleans media from any historical
 // upload host, provided this server is configured with the same Google Drive account.
-app.post("/moderation/delete-terminated-account", async (req,res) => {
+app.post(["/moderation/delete-terminated-account","/v2/moderation/delete-terminated-account"], async (req,res) => {
     try {
         if (!firebaseAdminReady) {
             return res.status(503).json({success:false,error:"Firebase Admin is not configured on this server."});
@@ -3312,12 +3278,18 @@ app.post("/moderation/delete-terminated-account", async (req,res) => {
         // Delete all owned video media and the dedicated channel artwork folders
         // before removing Firebase records. If Drive cleanup fails, preserve the
         // account records so a moderator can retry the permanent deletion.
-        for (const [videoId,video] of ownedVideos) {
-            if (video.driveFileId) await deleteDriveAssetsForVideo(video);
+        // Process every accessible item on this host. The next host can
+        // finish a mixed account without repeating successful deletes.
+        let pending=null;
+        for (const [,video] of ownedVideos) {
+            try { await deleteDriveAssetsForVideo(video); }
+            catch(error) { pending=error; }
         }
         for (const ownedChannelId of ownedChannelIds) {
-            await deleteChannelArtwork(ownedChannelId,channels[ownedChannelId] || {});
+            try { await deleteChannelArtwork(ownedChannelId,channels[ownedChannelId] || {}); }
+            catch(error) { pending=error; }
         }
+        if (pending) throw pending;
 
         const ownedLiveIds = new Set();
         for (const [id,session] of Object.entries(liveStreams)) {
@@ -3475,6 +3447,7 @@ app.post("/account/finalize-delete", async(req,res) => {
         const channelsOwned = new Set();
         for (const [id,c] of Object.entries(channels)) {
             if (c?.ownerId === user.uid) {
+                await deleteChannelArtwork(id,c);
                 channelsOwned.add(id);updates["channels/"+id] = null;
                 updates["communityPosts/"+id] = null;
                 updates["channelLikes/"+id] = null;
@@ -3739,14 +3712,15 @@ async function processLiveRecording(streamId) {
         if (!saved?.id) throw new Error("Google Drive did not confirm the final MP4.");
         await makePublic(saved.id);
 
+        const streamBase=String(job.serverBase || process.env.RENDER_EXTERNAL_URL || (process.env.RENDER_EXTERNAL_HOSTNAME ? "https://"+process.env.RENDER_EXTERNAL_HOSTNAME : "https://thovid-server.onrender.com")).replace(/\/+$/,"");
         const now = Date.now();
         const video = {
             title:job.title || "Live stream",
             description:job.description || "Recorded live stream",
             thumbnail:job.thumbnail || "",
             thumbnailFileId:"",
-            videoUrl:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\/+$/,"") + "/stream/" + encodeURIComponent(saved.id),
-            serverBase:String(job.serverBase || "https://thovidserver4.onrender.com").replace(/\/+$/,""),
+            videoUrl:streamBase + "/stream/" + encodeURIComponent(saved.id),
+            serverBase:streamBase,
             driveFileId:saved.id,
             driveUrl:"https://drive.google.com/file/d/" + saved.id + "/view",
             previewUrl:"https://drive.google.com/uc?export=view&id=" + saved.id,
@@ -4592,19 +4566,24 @@ async function retryArtworkCleanup(){
     artworkCleanupRunning=true;
     try{
         const db=firebaseAdmin.database();
-        const queue=db.ref("artworkCleanupQueue");
-        const jobs=(await queue.limitToFirst(30).get()).val()||{};
+        for(const name of ["artworkCleanupQueueV2","artworkCleanupQueue"]){
+        const queue=db.ref(name);
+        const jobs=(await queue.orderByChild("createdAt").limitToFirst(30).get()).val()||{};
         for(const [key,job] of Object.entries(jobs)){
             try{
-                if(!validFileId(job.fileId)||!job.channelId)continue;
+                if(!validFileId(job.fileId)||!/^[-\w]{1,128}$/.test(job.channelId||""))continue;
                 const channel=(await db.ref("channels").child(job.channelId).get()).val()||{};
-                if([channel.profilePicDriveFileId,channel.bannerDriveFileId].includes(job.fileId)){await queue.child(key).remove();continue;}
-                const drive=await getDrive();
-                try{await drive.files.delete({fileId:job.fileId});}catch(error){if(statusOf(error)!==404)throw error;}
+                if([artworkId(channel,"profile"),artworkId(channel,"banner")].includes(job.fileId)){await queue.child(key).remove();continue;}
+                await removeArtworkFile(job.channelId,job.fileId,job.kind);
                 await queue.child(key).remove();
-            }catch(error){console.warn("Artwork cleanup retry:",error.message);}
+            }catch(error){
+                console.warn("Artwork cleanup retry:",error.message);
+                await queue.child(key).transaction(current=>current?{...current,createdAt:Date.now()}:undefined);
+            }
+        }
         }
     }catch(error){console.warn("Artwork cleanup queue:",error.message);}
     finally{artworkCleanupRunning=false;}
 }
+setTimeout(retryArtworkCleanup,10000).unref();
 setInterval(retryArtworkCleanup,300000).unref();
