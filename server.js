@@ -2712,7 +2712,12 @@ app.post("/profile/upload-artwork", channelArtworkUpload.single("image"), async 
             [kind === "profile" ? "profilePicDriveFolderId" : "bannerDriveFolderId"]:folderId});
         if (previousFileId && previousFileId !== newFileId) {
             try { await d.files.delete({fileId:previousFileId}); }
-            catch (deleteError) { if (statusOf(deleteError) !== 404) console.warn("Previous channel artwork cleanup pending:",deleteError.message); }
+            catch (deleteError) {
+                if (statusOf(deleteError) !== 404) {
+                    console.warn("Previous channel artwork cleanup pending:",deleteError.message);
+                    await firebaseAdmin.database().ref("artworkCleanupQueue").push({fileId:previousFileId,channelId:channelRef.key,createdAt:Date.now()}).catch(error=>console.error("Could not persist artwork cleanup:",error.message));
+                }
+            }
         }
         return res.json({success:true,kind,url:imageUrl,fileName,folderName:username,message:kind==="profile"?"Profile picture updated.":"Channel banner updated."});
     } catch(error) {
@@ -4580,3 +4585,26 @@ server.listen(PORT, "0.0.0.0", () => {
     console.log("WebRTC signaling: /live-signal");
     console.log("Maximum live viewers per stream:", MAX_LIVE_VIEWERS);
 });
+
+let artworkCleanupRunning=false;
+async function retryArtworkCleanup(){
+    if(!firebaseAdminReady||artworkCleanupRunning)return;
+    artworkCleanupRunning=true;
+    try{
+        const db=firebaseAdmin.database();
+        const queue=db.ref("artworkCleanupQueue");
+        const jobs=(await queue.limitToFirst(30).get()).val()||{};
+        for(const [key,job] of Object.entries(jobs)){
+            try{
+                if(!validFileId(job.fileId)||!job.channelId)continue;
+                const channel=(await db.ref("channels").child(job.channelId).get()).val()||{};
+                if([channel.profilePicDriveFileId,channel.bannerDriveFileId].includes(job.fileId)){await queue.child(key).remove();continue;}
+                const drive=await getDrive();
+                try{await drive.files.delete({fileId:job.fileId});}catch(error){if(statusOf(error)!==404)throw error;}
+                await queue.child(key).remove();
+            }catch(error){console.warn("Artwork cleanup retry:",error.message);}
+        }
+    }catch(error){console.warn("Artwork cleanup queue:",error.message);}
+    finally{artworkCleanupRunning=false;}
+}
+setInterval(retryArtworkCleanup,300000).unref();
