@@ -278,7 +278,9 @@ function probeVideoStreams(inputPath) {
             const width = dimensions ? Number(dimensions[1]) : null;
             const height = dimensions ? Number(dimensions[2]) : null;
             const profile = output.match(/\bVideo:\s*[a-zA-Z0-9_]+\s*\(([^)]+)\)/i)?.[1]?.toLowerCase() || null;
-            resolve({ videoCodec, audioCodec, pixelFormat, width, height, profile });
+            const d=output.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
+const duration=d?3600*Number(d[1])+60*Number(d[2])+Number(d[3]):0;
+resolve({ duration,videoCodec, audioCodec, pixelFormat, width, height, profile });
         });
     });
 }
@@ -334,9 +336,9 @@ function hasFastStartMp4(filePath) {
     }
 }
 
-function runFfmpeg(args, outputPath, mode) {
+function runFfmpeg(args, outputPath, mode, progress) {
     return new Promise((resolve, reject) => {
-        const child = spawn(ffmpegPath, args, {
+        const child = spawn(ffmpegPath, ["-progress","pipe:2","-nostats",...args], {
             stdio: ["ignore", "ignore", "pipe"]
         });
         let errorOutput = "";
@@ -366,6 +368,8 @@ function runFfmpeg(args, outputPath, mode) {
         };
         child.stderr.on("data", chunk => {
             errorOutput = (errorOutput + chunk.toString()).slice(-12000);
+const elapsed=errorOutput.match(/out_time_us=\d+/g)?.at(-1);
+if(progress&&elapsed)progress(Number(elapsed.split("=")[1])/1e6);
         });
         child.once("error", error => {
             if (settled) return;
@@ -397,7 +401,7 @@ function runFfmpeg(args, outputPath, mode) {
     });
 }
 
-async function convertVideoToMp4(inputPath, priority = 1) {
+async function convertVideoToMp4(inputPath, priority = 1, inspected=null,uploadId=null) {
     const processingStartedAt = Date.now();
     const inputBytes = fs.existsSync(inputPath) ? fs.statSync(inputPath).size : 0;
     console.log("VIDEO PROCESSING START:", { file:path.basename(inputPath), bytes:inputBytes });
@@ -405,7 +409,7 @@ async function convertVideoToMp4(inputPath, priority = 1) {
 
     const outputPath = `${inputPath}.converted.mp4`;
     let streams = { videoCodec:null, audioCodec:null, pixelFormat:null, width:null, height:null, profile:null };
-    try { streams = await probeVideoStreams(inputPath); }
+    try { streams = inspected?.videoCodec?inspected:await probeVideoStreams(inputPath); }
     catch (error) { console.warn("Video probe failed; using safe conversion:", error.message); }
 
     // H.264 8-bit 4:2:0 is already browser-compatible. Do not cap it at 1080p:
@@ -416,21 +420,31 @@ async function convertVideoToMp4(inputPath, priority = 1) {
         noVideo.nonRetryable = true;
         throw noVideo;
     }
-    const h264Video = streams.videoCodec === "h264" &&
+    let last=-1;
+const progress=seconds=>{
+if(!uploadId||!streams.duration)return;
+const percent=Math.min(99,Math.floor(seconds*100/streams.duration));
+if(percent>last){last=percent;rememberUploadState(uploadId,{conversionPercent:percent})}
+};
+const h264Video = streams.videoCodec === "h264" &&
         streams.pixelFormat === "yuv420p" &&
         !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
     const hasAudio = !!streams.audioCodec;
     const aacAudio = !hasAudio || streams.audioCodec === "aac";
 
     if (h264Video && aacAudio &&
-        path.extname(inputPath).toLowerCase() === ".mp4" &&
+        /\.(mp4|part)$/i.test(inputPath) &&
         hasFastStartMp4(inputPath)) {
         console.log("VIDEO PROCESSING COMPLETE:", {
             mode:"original-file-passthrough",
             seconds:Math.round((Date.now()-processingStartedAt)/1000),
             bytes:inputBytes
         });
-        return inputPath;
+        if(inputPath.endsWith(".part")){
+await fs.promises.rename(inputPath,outputPath);
+return outputPath;
+}
+return inputPath;
     }
 
     // Preserve the original H.264 video bit-for-bit. If only the container or
@@ -443,7 +457,7 @@ async function convertVideoToMp4(inputPath, priority = 1) {
             ...(aacAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "160k"]),
             "-movflags", "+faststart",
             "-f", "mp4", outputPath
-        ], outputPath, "quality-preserving H.264 remux");
+        ], outputPath, "quality-preserving H.264 remux",progress);
         console.log("VIDEO PROCESSING COMPLETE:", {
             mode:"h264-video-copy",
             seconds:Math.round((Date.now()-processingStartedAt)/1000),
@@ -471,7 +485,7 @@ async function convertVideoToMp4(inputPath, priority = 1) {
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
     // Only one libx264 encode at a time: it is the memory-hungry step.
-    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode"), priority);
+    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode",progress), priority);
     console.log("VIDEO PROCESSING COMPLETE:", {
         mode:"compatibility-transcode",
         seconds:Math.round((Date.now()-processingStartedAt)/1000),
@@ -560,7 +574,7 @@ function pendingUploadPayload(id, state) {
     return {
         success: false,
         pending: true,
-        state: state.status,
+        state: state.status,conversionPercent:state.conversionPercent,
         position: state.status === "queued" ? uploadQueuePosition(id) : 0,
         activeUploads,
         capacity: getAdaptiveUploadLimit(),
@@ -985,7 +999,7 @@ app.get("/upload/capacity", (req, res) => {
 
     res.json({
         success: true,
-        accepting,
+        accepting,chunkSize:partSize,
         reason,
         pending,
         maxPending: MAX_PENDING_UPLOADS,
@@ -1177,7 +1191,7 @@ async function processUploadJob(job) {
         try { dimensions = await probeVideoStreams(paths.video); }
         catch (probeError) { console.warn("Could not read source video dimensions:", probeError.message); }
 
-        paths.converted = await convertVideoToMp4(paths.video);
+        paths.converted = await convertVideoToMp4(paths.video,1,dimensions,uploadId);
         if (path.extname(paths.converted).toLowerCase() !== ".mp4") {
             throw new Error("Video conversion did not produce an MP4 file.");
         }
@@ -1227,9 +1241,20 @@ async function processUploadJob(job) {
     }
     if (thumbnailFileId) await makePublic(thumbnailFileId);
 
-    return buildUploadResult({
-        uploadId, baseUrl, videoMeta, videoName, thumbnailFileId, storedVideoSize, dimensions
-    });
+    const result=buildUploadResult({uploadId,baseUrl,videoMeta,videoName,thumbnailFileId,storedVideoSize,dimensions});
+    if(job.dataSaver&&paths.converted&&dimensions.height>240){
+        const small=paths.converted+".240.mp4";
+        try{
+            await withEncodeLock(()=>runFfmpeg(["-y","-i",paths.converted,"-map","0:v:0","-map","0:a:0?","-vf","scale=426:240:force_original_aspect_ratio=decrease:force_divisible_by=2","-c:v","libx264","-preset","veryfast","-b:v","300k","-pix_fmt","yuv420p","-c:a","aac","-b:a","64k","-movflags","+faststart",small],small,"Data Saver"));
+            if(fs.statSync(small).size<storedVideoSize){
+                const variant=await d.files.create({requestBody:{name:"240p-"+videoName,parents:[folderId]},media:{mimeType:"video/mp4",body:fs.createReadStream(small)},fields:"id"});
+                await d.files.update({fileId:videoMeta.id,requestBody:{appProperties:{thovid240pId:variant.data.id}}});
+                await makePublic(variant.data.id);
+                result.lowQualityFileId=variant.data.id;
+            }
+        }catch(e){console.warn("Optional 240p export skipped",e.message)}finally{cleanup(small)}
+    }
+    return result;
 }
 
 async function runUploadJob(job) {
@@ -1256,6 +1281,166 @@ async function runUploadJob(job) {
     }
 }
 
+const thumbMemory=new Map();
+let resizing=0;
+function smallImage(input,gif,width){
+return new Promise((resolve,reject)=>{
+if(resizing>=2)return reject(Error("Image worker busy"));
+resizing++;
+const args=["-v","error","-threads","1","-max_alloc","33554432","-protocol_whitelist","pipe","-f",gif?"gif":"image2pipe","-i","pipe:0","-filter_threads","1","-threads","1","-vf",(gif?"fps=10,":"")+"scale=min(iw\\,"+width+"):min(ih\\,"+width+"):force_original_aspect_ratio=decrease",...(gif?["-t","8","-loop","0","-f","gif"]:["-frames:v","1","-q:v","5","-f","mjpeg"]),"pipe:1"];
+const p=spawn(ffmpegPath,args,{stdio:["pipe","pipe","ignore"],timeout:15000});
+const data=[];let bytes=0;
+p.stdout.on("data",buf=>{bytes+=buf.length;if(bytes>524288)p.kill("SIGKILL");else data.push(buf)});
+p.on("error",reject);p.on("close",code=>{resizing--;if(code||!bytes||bytes>524288)reject(Error("Image conversion failed"));else resolve(Buffer.concat(data))});
+p.stdin.on("error",()=>{});
+if(Buffer.isBuffer(input))p.stdin.end(input);
+else{input.on("error",()=>p.kill());p.on("close",()=>input.destroy());input.pipe(p.stdin)}
+});
+}
+app.post("/comment-gif",async(req,res,next)=>{
+try{await getBearerUser(req);next()}catch{res.sendStatus(401)}
+},express.raw({type:"image/gif",limit:"3mb"}),async(req,res)=>{
+try{
+if(!Buffer.isBuffer(req.body)||req.body.length<10||req.body.readUInt16LE(6)>1920||req.body.readUInt16LE(8)>1920)return res.sendStatus(400);
+let out=await smallImage(req.body,true,240);
+if(out.length>180000)out=await smallImage(req.body,true,140);
+if(out.length>180000)return res.sendStatus(413);
+res.json({image:"data:image/gif;base64,"+out.toString("base64")});
+}catch{res.sendStatus(422)}
+});
+
+// Mirror small card fields only when the corresponding RTDB feed is enabled.
+function videoCardSummary(v){
+if(!v||v.terminated||v.private||v.visibility==="private"||v.visibility==="unlisted"||v.banned||v.scheduledAt>Date.now())return null;
+const fields="title channelId channelName ownerId uploaded publishedAt thumbnail thumbnailFileId serverBase videoType likes dislikes views madeForKids premiumOnly liveStream endedAt collaboratorChannelIds tags videoWidth videoHeight".split(" ");
+const card={};
+for(const k of fields)if(v[k]!=null)card[k]=v[k];
+card.description=String(v.description||"").slice(0,320);
+card.contentWarning=!!(v.contentWarning||v.moderationMessage||v.moderation?.message)?"warning":"";
+card.hasMedia=!!(v.driveFileId||v.videoUrl);
+return card.hasMedia?card:null;
+}
+async function startCardMirror(){
+if(!firebaseAdminReady)return;
+const db=firebaseAdmin.database();
+if((await db.ref("videoSummaryConfig/enabled").get()).val()!==true)return;
+const target=db.ref("videoSummaries");
+let last={},pending,busy=false;
+async function flush(){
+if(busy)return;
+busy=true;
+try{
+while(pending){
+const videos=pending;pending=null;
+const next={},diff={};
+for(const [id,v] of Object.entries(videos)){
+const card=videoCardSummary(v);if(!card)continue;
+next[id]=JSON.stringify(card);
+if(last[id]!==next[id])diff[id]=card;
+}
+for(const id of Object.keys(last))if(!next[id])diff[id]=null;
+if(Object.keys(diff).length)await target.update(diff);
+last=next;
+await db.ref("videoSummaryConfig/refreshed").set(Date.now());
+}
+}catch(e){console.error("Card update",e.message)}finally{busy=false}
+}
+last=(await target.get()).val()||{};
+db.ref("videos").on("value",snap=>{pending=snap.val()||{};void flush()},e=>console.warn("Card listener",e.message));
+}
+startCardMirror().catch(e=>console.warn("Card feed unavailable",e.message));
+const partSessions=new Map();
+const partSize=4*1024*1024;
+setInterval(()=>{
+for(const [id,s] of partSessions)if(!s.busy&&Date.now()-s.time>1800000){cleanup(s.path);partSessions.delete(id)}
+},60000).unref();
+app.post("/upload/part",async(req,res,next)=>{
+try{req.partUser=(await getBearerUser(req)).uid;next()}catch{res.sendStatus(401)}
+},express.raw({type:"application/octet-stream",limit:partSize}),async(req,res)=>{
+const id=req.query.id,offset=Number(req.query.offset),size=Number(req.query.size);
+if(typeof id!=="string"||!/^[-\w]{8,100}$/.test(id)||!Number.isSafeInteger(size)||size>MAX_UPLOAD_BYTES||size<1||!Number.isSafeInteger(offset)||offset<0||!Buffer.isBuffer(req.body)||req.body.length!==Math.min(partSize,size-offset)||!req.body.length)return res.sendStatus(400);
+let s=partSessions.get(id);
+if(!s){
+if(offset!==0||partSessions.size>=4||[...partSessions.values()].some(x=>x.uid===req.partUser&&x.busy))return res.sendStatus(409);
+s={uid:req.partUser,path:path.join(UPLOAD_DIR,crypto.randomUUID()+".part"),offset:0,size,time:Date.now()};
+partSessions.set(id,s);
+}
+if(s.busy||s.uid!==req.partUser||s.size!==size||offset>s.offset)return res.sendStatus(409);
+s.busy=true;
+try{
+if(offset===s.offset){
+await fs.promises.appendFile(s.path,req.body);
+s.offset+=req.body.length;
+}
+s.time=Date.now();
+res.json({offset:s.offset});
+}catch{partSessions.delete(id);cleanup(s.path);res.sendStatus(507)}finally{s.busy=false}
+});
+async function attachParts(req,res,next){
+if(!req.query.parts)return next();
+const s=partSessions.get(req.thovidUploadId);
+try{
+if(s&&!s.busy&&s.offset===s.size&&!req.files?.video){
+const user=await getBearerUser(req);
+if(user.uid===s.uid&&partSessions.get(req.thovidUploadId)===s){
+partSessions.delete(req.thovidUploadId);
+req.files.video=[{path:s.path,size:s.size,originalname:"video"}];
+return next();
+}
+}
+}catch{}
+req.finishReceive?.();
+cleanup(req.files?.thumbnail?.[0]?.path);
+cleanup(req.files?.video?.[0]?.path);
+rememberUploadState(req.thovidUploadId,{status:"failed",retryable:true,error:"Upload session expired"});
+res.sendStatus(409);
+}
+async function verifyAdClip(video){
+if(video.premiumOnly||video.private||video.visibility==="private"||!validFileId(video.driveFileId))throw new Error("Choose a public video.");
+const drive=await getDrive();
+const info=await drive.files.get({fileId:video.driveFileId,fields:"videoMediaMetadata(durationMillis)"});
+const duration=Number(info.data.videoMediaMetadata?.durationMillis);
+if(!(duration>0&&duration<=60000))throw Object.assign(new Error("Choose a video up to 60 seconds long. New videos must finish Drive processing first."),{httpStatus:400});
+}
+app.post("/social/action",async(req,res)=>{
+try{
+const user=await getBearerUser(req),db=firebaseAdmin.database();
+const {action,id,key,value}=req.body;
+const valid=x=>typeof x==="string"&&/^[a-zA-Z0-9_-]{1,128}$/.test(x);
+if(!valid(id)||!valid(key))return res.sendStatus(400);
+const read=async p=>(await db.ref(p).get()).val();
+if(action==="chatAccess"){
+const live=await read("liveStreams/"+id);
+if(!live||live.status==="ended")return res.sendStatus(404);
+return res.json({success:true,owner:live.ownerId===user.uid,moderator:await read("streamModerators/"+id+"/"+user.uid)===true});
+}
+if(action==="heart"){
+const v=await read("videos/"+id);
+if(!v||v.ownerId!==user.uid)return res.sendStatus(403);
+const r=db.ref("videoComments/"+id+"/"+key);
+await r.transaction(c=>c?{...c,creatorHeart:value===true}:c);
+}else if(action==="vote"){
+const p="communityPosts/"+id+"/"+key;
+const opts=await read(p+"/choices");
+if(!Array.isArray(opts)||!Number.isInteger(value)||!opts[value])return res.sendStatus(400);
+await db.ref(p+"/votes/"+user.uid).set(value);
+}else if(action==="chatRole"||action==="removeChat"){
+const room=liveRooms.get(id)||await read("liveStreams/"+id);
+if(!room||room.status==="ended")return res.sendStatus(404);
+const owner=room.ownerId===user.uid;
+if(action==="chatRole"){
+if(!owner||key===room.ownerId)return res.sendStatus(403);
+await db.ref("streamModerators/"+id+"/"+key).set(value===true?true:null);
+}else{
+if(!owner&&await read("streamModerators/"+id+"/"+user.uid)!==true)return res.sendStatus(403);
+if(!owner&&await read("liveChats/"+id+"/"+key+"/uid")===room.ownerId)return res.sendStatus(403);
+await db.ref("liveChats/"+id+"/"+key).remove();
+}
+}else return res.sendStatus(400);
+res.json({success:true});
+}catch{res.status(403).json({error:"Sign in or check your permissions."})}
+});
+
 app.post(
     "/upload",
     beginUploadReceive,
@@ -1263,6 +1448,7 @@ app.post(
         { name: "video", maxCount: 1 },
         { name: "thumbnail", maxCount: 1 }
     ]),
+    attachParts,
     (req, res) => {
         const uploadId = req.thovidUploadId;
         const videoFile = req.files?.video?.[0];
@@ -1279,6 +1465,7 @@ app.post(
         const job = {
             uploadId,
             baseUrl: requestBaseUrl(req),
+            dataSaver:req.body?.dataSaver==="1",
             name: String(req.body?.name || videoFile.originalname || "ThoVid-video").slice(0, 240),
             thumbnailName: String(req.body?.thumbnailName || thumbnailFile?.originalname || "thumbnail.jpg"),
             thumbnailMime: thumbnailFile?.mimetype || "image/jpeg",
@@ -1524,7 +1711,10 @@ app.get(
                 return res.status(400).send("Invalid thumbnail file ID.");
             }
 
-            const d = await getDrive();
+            const width=[240,480,800].includes(Number(req.query.w))?Number(req.query.w):0;
+const cacheKey=fileId+"-"+width;
+if(width&&thumbMemory.has(cacheKey))return res.set("Cache-Control","public, max-age=86400").type("image/jpeg").send(thumbMemory.get(cacheKey));
+const d = await getDrive();
 
             const meta = await d.files.get({
                 fileId,
@@ -1546,7 +1736,13 @@ app.get(
                 return;
             }
             res.set("Cache-Control", "public, max-age=2592000, stale-while-revalidate=604800, immutable");
-            res.type(mimeType);
+            if(width&&resizing<2&&/^image\/(jpeg|png|webp)$/i.test(mimeType)){
+const compressed=await smallImage(upstream,false,width);
+if(thumbMemory.size>=60)thumbMemory.delete(thumbMemory.keys().next().value);
+thumbMemory.set(cacheKey,compressed);
+return res.type("image/jpeg").send(compressed);
+}
+res.type(mimeType);
             return await pipelineAsync(upstream, res);
         } catch (error) {
             if (upstream && !upstream.destroyed) {
@@ -1954,7 +2150,10 @@ app.post("/thovid-ads/request", async (req,res) => {
         const db=firebaseAdmin.database(),video=(await db.ref("videos/"+videoId).get()).val();
         if(!video||String(video.ownerId||"")!==String(user.uid)||video.terminated)return res.status(403).json({success:false,error:"You can only promote your own published videos."});
         const id=crypto.randomUUID().replace(/-/g,""),now=Date.now();
-        await db.ref("thovidAdRequests/"+id).set({videoId,videoTitle:String(video.title||"Untitled").slice(0,150),ownerId:user.uid,email:String(user.email||""),channelName:String(video.channelName||""),hours,priceCad:priceByHours[hours],status:"PENDING_PAYMENT",createdAt:now});
+        const inPlayer=req.body.inPlayer===true;
+if(inPlayer)await verifyAdClip(video);
+const delay=inPlayer&&req.body.delay===15?15:0;
+await db.ref("thovidAdRequests/"+id).set({videoId,videoTitle:String(video.title||"Untitled").slice(0,150),ownerId:user.uid,email:String(user.email||""),channelName:String(video.channelName||""),hours,priceCad:(priceByHours[hours]*100+(delay?20:0))/100,inPlayer,delay,status:"PENDING_PAYMENT",createdAt:now});
         return res.status(201).json({success:true,requestId:id,message:"Ad request submitted. It will begin after your mailed payment is received and verified."});
     }catch(error){return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not submit ad request."});}
 });
@@ -2018,9 +2217,13 @@ async function activateThoVidAd(videoId,hours,requestId,adminUid){
     const channelId=String(video.channelId||"");
     if(channelId){const channel=(await db.ref("channels/"+channelId).get()).val();if(!channel||channel.terminated||channel.banned)throw new Error("The video's channel is unavailable.");}
     const now=Date.now(),id=crypto.randomUUID().replace(/-/g,"");
-    const ad={videoId,channelId,title:String(video.title||"Untitled").slice(0,150),ownerId:String(video.ownerId||""),hours,priceCad:priceByHours[hours],active:true,startedAt:now,expiresAt:now+hours*60*60*1000,activatedBy:adminUid,requestId:requestId||""};
+    const request=requestId?(await db.ref("thovidAdRequests/"+requestId).get()).val():null;
+const inPlayer=request?.inPlayer===true;
+if(inPlayer)await verifyAdClip(video);
+const delay=inPlayer&&request.delay===15?15:0;
+const ad={videoId,inPlayer,delay,channelId,title:String(video.title||"Untitled").slice(0,150),ownerId:String(video.ownerId||""),hours,priceCad:(priceByHours[hours]*100+(delay?20:0))/100,active:true,startedAt:now,expiresAt:now+hours*60*60*1000,activatedBy:adminUid,requestId:requestId||""};
     await db.ref("siteContent/thovidAds/"+id).set(ad);
-    if(requestId)await db.ref("thovidAdRequests/"+requestId).update({status:"ACTIVE",adId:id,activatedAt:now,activatedBy:adminUid});
+    if(requestId)await db.ref("thovidAdRequests/"+requestId).update({status:"ACTIVE",adId:id,expiresAt:ad.expiresAt,activatedAt:now,activatedBy:adminUid});
     return ad;
 }
 app.post("/thovid-ads/admin-activate",async(req,res)=>{
