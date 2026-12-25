@@ -179,7 +179,7 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Headers",
         requestedHeaders || "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id");
     res.setHeader("Access-Control-Expose-Headers",
-        "Content-Length, Content-Range, Accept-Ranges, Content-Type");
+        "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, X-Thovid-Cache");
     res.setHeader("Access-Control-Max-Age", "86400");
     if (req.headers["access-control-request-private-network"] === "true") {
         res.setHeader("Access-Control-Allow-Private-Network", "true");
@@ -1305,8 +1305,8 @@ res.json({image:"data:image/gif;base64,"+out.toString("base64")});
 
 // Mirror small card fields only when the corresponding RTDB feed is enabled.
 function videoCardSummary(v){
-if(!v||v.terminated||v.private||v.visibility==="private"||v.visibility==="unlisted"||v.banned||v.scheduledAt>Date.now())return null;
-const fields="title channelId channelName ownerId uploaded publishedAt thumbnail thumbnailFileId serverBase videoType likes dislikes views madeForKids premiumOnly liveStream endedAt collaboratorChannelIds tags videoWidth videoHeight".split(" ");
+if(!v||v.terminated||v.private||v.visibility==="private"||v.visibility==="unlisted"||v.banned||(!v.premiere&&v.scheduledAt>Date.now()))return null;
+const fields="title channelId channelName ownerId uploaded publishedAt thumbnail thumbnailFileId serverBase videoType likes dislikes views madeForKids premiumOnly liveStream endedAt collaboratorChannelIds tags videoWidth videoHeight premiere scheduledAt isShort".split(" ");
 const card={};
 for(const k of fields)if(v[k]!=null)card[k]=v[k];
 card.description=String(v.description||"").slice(0,320);
@@ -1477,6 +1477,39 @@ const info=await drive.files.get({fileId:video.driveFileId,fields:"videoMediaMet
 const duration=Number(info.data.videoMediaMetadata?.durationMillis);
 if(!(duration>0&&duration<=60000))throw Object.assign(new Error("Choose a video up to 60 seconds long. New videos must finish Drive processing first."),{httpStatus:400});
 }
+// Record the token's original authentication time, never a page refresh.
+// Transactions keep retries on different replicas idempotent.
+app.post("/account/logins",async(req,res)=>{
+res.set("Cache-Control","private, no-store");
+let user;
+try{user=await getBearerUser(req)}catch{return res.sendStatus(401)}
+try{
+const path=firebaseAdmin.database().ref("accountLogins/"+user.uid);
+const time=Number(user.auth_time)*1000;
+const device=String(req.body?.device||"");
+if(device&&Number.isFinite(time)&&Math.abs(Date.now()-time)<300000){
+const agent=String(req.headers["user-agent"]||"");
+const browser=/Edg/.test(agent)?"Edge":/Firefox/.test(agent)?"Firefox":/Chrome/.test(agent)?"Chrome":/Safari/.test(agent)?"Safari":"Browser";
+const os=/Android/.test(agent)?"Android":/iPhone|iPad/.test(agent)?"iOS":/Windows/.test(agent)?"Windows":/CrOS/.test(agent)?"ChromeOS":/Mac/.test(agent)?"macOS":/Linux/.test(agent)?"Linux":"Other";
+await path.transaction(items=>{
+const entries=Object.values(items||{}).filter(e=>e&&e.time!==time);
+return [{time,device:browser+" · "+os},...entries].sort((a,b)=>b.time-a.time).slice(0,20);
+});
+}
+const entries=Object.values((await path.get()).val()||{}).filter(Boolean);
+res.json({success:true,entries});
+}catch{res.status(503).json({error:"Sign-in history unavailable."})}
+});
+async function acceptSocialPost(uid,chat=false){
+const now=Date.now();
+const result=await firebaseAdmin.database().ref("postLimits/"+uid+"/"+(chat?"chat":"comments")).transaction(value=>{
+const times=Object.values(value||{}).filter(t=>t>now-60000);
+if(times.length>=(chat?20:6)||now-times.at(-1)<(chat?1000:3000))return;
+return [...times,now];
+});
+return result.committed;
+}
+
 app.post("/social/action",async(req,res)=>{
 try{
 const user=await getBearerUser(req),db=firebaseAdmin.database();
@@ -1732,6 +1765,9 @@ app.get(
 
             const width=[240,480,800].includes(Number(req.query.w))?Number(req.query.w):0;
 const cacheKey=fileId+"-"+width;
+const tag='"thumb-'+cacheKey+'"';
+res.set("ETag",tag);
+if(req.headers["if-none-match"]===tag)return res.set("Cache-Control","public, max-age=2592000, immutable").status(304).end();
 if(width&&thumbMemory.has(cacheKey))return res.set("Cache-Control","public, max-age=2592000, immutable").type("image/jpeg").send(thumbMemory.get(cacheKey));
 const d = await getDrive();
 
@@ -1846,7 +1882,7 @@ async function getCachedDriveMetadata(d, fileId) {
         if (oldestKey) driveMetadataCache.delete(oldestKey);
     }
     driveMetadataCache.set(fileId, {
-        data: { size, mimeType: data.mimeType || "application/octet-stream", name: data.name || "" },
+        data: { size, modified: data.modifiedTime||"", mimeType: data.mimeType || "application/octet-stream", name: data.name || "" },
         expiresAt: now + DRIVE_METADATA_TTL_MS
     });
     return driveMetadataCache.get(fileId).data;
@@ -2069,6 +2105,7 @@ async function handleDriveStream(req, res, headOnly = false, low = false) {
         }
 
         const videoRecord = await findVideoRecordByDriveId(fileId);
+        if(videoRecord?.premiere&&Number(videoRecord.scheduledAt)>Date.now())return res.set("Cache-Control","no-store").status(403).send("This premiere has not started.");
         if (videoRecord?.premiumOnly === true) {
             const ticket = verifyPremiumStreamTicket(req.query.ticket, fileId);
             if (!ticket) {
@@ -2093,7 +2130,15 @@ async function handleDriveStream(req, res, headOnly = false, low = false) {
             if (!videoRecord || videoRecord.banned || meta.mimeType !== "video/mp4") return res.status(404).end();
             return await streamLow(req,res,d,fileId);
         }
-        const range = parseSingleByteRange(req.headers.range, meta.size);
+        const cacheable=videoRecord&&!videoRecord.premiumOnly&&!videoRecord.private&&!videoRecord.banned&&!videoRecord.terminated&&!(videoRecord.scheduledAt>Date.now())&&!["private","unlisted"].includes(videoRecord.visibility);
+        const etag='"'+fileId+'-'+meta.size+'-'+Date.parse(meta.modified)+'"';
+        res.set("Cache-Control",cacheable?"public, max-age=604800, immutable":"private, no-store");
+        if(cacheable){
+            res.set("ETag",etag);
+            res.set("X-Thovid-Cache","public-video");
+            if(req.headers["if-none-match"]===etag)return res.status(304).end();
+        }
+        const range = parseSingleByteRange(req.headers["if-range"]&&req.headers["if-range"]!==etag?null:req.headers.range, meta.size);
 
         if (range?.invalid) {
             return res.status(416)
@@ -2110,7 +2155,7 @@ async function handleDriveStream(req, res, headOnly = false, low = false) {
             "Content-Length": String(end - start + 1),
             "Accept-Ranges": "bytes",
             // Browser-side caching avoids repeating requests when users replay.
-            "Cache-Control": videoRecord?.premiumOnly === true ? "private, no-store" : "public, max-age=604800, immutable",
+            "Cache-Control": res.get("Cache-Control"),
             "X-Content-Type-Options": "nosniff"
         };
         if (partial) headers["Content-Range"] = `bytes ${start}-${end}/${meta.size}`;
@@ -2976,6 +3021,7 @@ app.post("/games/:gameId/comments", async (req,res) => {
     try {
         const user=await getBearerUser(req), id=String(req.params.gameId||""), text=String(req.body?.text||"").trim();
         if(!text||text.length>1000) return res.status(400).json({success:false,error:"Comment must be 1–1,000 characters."});
+        if(!await acceptSocialPost(user.uid))return res.status(429).json({success:false,error:"Please wait before posting another comment."});
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
         if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
         const channels=(await firebaseAdmin.database().ref("channels").get()).val()||{};
@@ -3449,6 +3495,7 @@ app.post(["/moderation/delete-terminated-account","/v2/moderation/delete-termina
         }
 
         updates["users/"+ownerUid] = null;
+        updates["accountLogins/"+ownerUid]=null;updates["postLimits/"+ownerUid]=null;
         updates["moderationBans/"+ownerUid] = null;
         updates["moderators/"+ownerUid] = null;
         updates["drafts/"+ownerUid] = null;
@@ -3552,6 +3599,7 @@ app.post("/account/finalize-delete", async(req,res) => {
             }
         }
         updates["users/"+user.uid] = null;
+        updates["accountLogins/"+user.uid]=null;updates["postLimits/"+user.uid]=null;
         // Delete DB first; a retry can still finish Auth cleanup if interrupted.
         await db.ref().update(updates);
         await firebaseAdmin.auth().deleteUser(user.uid);
@@ -4277,6 +4325,7 @@ app.post("/party-watch/:roomId/message", async (req, res) => {
         if (!room.participants?.[user.uid]) { const e=new Error("Join this room before chatting.");e.httpStatus=403;throw e; }
         const message=String(req.body?.message || "").trim().slice(0,500);
         if (!message) { const e=new Error("Message cannot be empty.");e.httpStatus=400;throw e; }
+        if(!await acceptSocialPost(user.uid,true))return res.status(429).json({error:"Please wait before sending another message."});
         const item=ref.child("messages").push();
         await item.set({uid:user.uid,name:String(user.name || user.email || "ThoVid user").slice(0,80),text:message,createdAt:Date.now()});
         res.set("Cache-Control","no-store").json({success:true,messageId:item.key});
