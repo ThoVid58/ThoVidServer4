@@ -1341,6 +1341,14 @@ if(!v||v.terminated||v.private||v.visibility==="private"||v.visibility==="unlist
 const fields="title channelId channelName ownerId uploaded publishedAt thumbnail thumbnailFileId serverBase videoType likes dislikes views madeForKids premiumOnly liveStream endedAt collaboratorChannelIds tags videoWidth videoHeight durationSeconds duration premiere scheduledAt isShort".split(" ");
 const card={};
 for(const k of fields)if(v[k]!=null)card[k]=v[k];
+// Keep an explicit Video choice. Never promote a known long or non-portrait upload.
+const seconds=Number(v.durationSeconds??v.duration);
+const width=Number(v.videoWidth),height=Number(v.videoHeight);
+if(v.isShort===false||seconds>60||seconds<=0||(width>0&&height>0&&height<=width)){
+    card.isShort=false;
+}else if(width>0&&height>width&&seconds>0&&seconds<=60){
+    card.isShort=true;
+}
 card.description=String(v.description||"").slice(0,320);
 card.contentWarning=!!(v.contentWarning||v.moderationMessage||v.moderation?.message)?"warning":"";
 card.hasMedia=!!(v.driveFileId||v.videoUrl);
