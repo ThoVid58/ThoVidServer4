@@ -971,6 +971,7 @@ app.get("/health", (req, res) => {
         playbackBandwidth: "requested byte ranges only",
         uploadPipeline: "v2-accept-then-process",
         playerAdsV2: true,
+        videoViews: true,
         live240p: !!ffmpegPath && !lowStreamBusy && !encodeBusy && !activeLiveRenders,
         liveStreamingEnabled: firebaseAdminReady,
         googleDriveConfigured: !!(process.env.GOOGLE_OAUTH_CLIENT_JSON && process.env.GOOGLE_OAUTH_TOKEN_JSON) || (fs.existsSync(CREDENTIALS_PATH) && fs.existsSync(TOKEN_PATH)),
@@ -1122,6 +1123,7 @@ function buildUploadResult({ uploadId, baseUrl, videoMeta, videoName, thumbnailF
         format: "mp4",
         videoWidth: Number(dimensions?.width) || 0,
         videoHeight: Number(dimensions?.height) || 0,
+        durationSeconds: Number(dimensions?.duration) || 0,
         size: videoMeta.size || storedVideoSize,
         driveUrl: `https://drive.google.com/file/d/${fileId}/view`,
         previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
@@ -1303,10 +1305,40 @@ res.json({image:"data:image/gif;base64,"+out.toString("base64")});
 }catch(error){if(error.message==="Image worker busy")return res.sendStatus(503);res.status(422).json({error:"Could not read this GIF."})}
 });
 
+// Only used if a client cannot update the public counter directly.
+const viewRequests=new Map();
+app.post("/video-view",async(req,res)=>{
+res.set("Cache-Control","no-store");
+const {id,visitId}=req.body||{};
+if(typeof id!=="string"||!/^[-\w]{1,128}$/.test(id)||typeof visitId!=="string"||!/^[-a-f0-9]{36}$/i.test(visitId))return res.sendStatus(400);
+try{
+const user=req.headers.authorization?await getBearerUser(req).catch(()=>null):null;
+if(req.headers.authorization&&!user)return res.sendStatus(401);
+const now=Date.now(),actor=user?"u:"+user.uid:"g:"+req.ip+":"+String(req.headers["user-agent"]||"").slice(0,128);
+const recent=(viewRequests.get(actor)||[]).filter(at=>at>now-60000);
+if(recent.length>=45)return res.status(429).json({error:"Too many views."});
+recent.push(now);viewRequests.set(actor,recent);
+const db=firebaseAdmin.database(),video=db.ref("videos/"+id),v=(await video.get()).val();
+if(!v||v.private||v.visibility==="private"||v.terminated||v.banned||v.scheduledAt>now||!(v.driveFileId||v.videoUrl))return res.sendStatus(404);
+if(v.premiumOnly&&(!user||user.uid!==v.ownerId&&!await requireActivePremium(user.uid)))return res.sendStatus(403);
+const viewer=crypto.createHash("sha256").update(id+":"+actor).digest("hex").slice(0,32);
+const receipt=db.ref("videoViewReceipts/"+id+"/"+viewer);
+const claim=await receipt.transaction(old=>{
+if(old?.visitId===visitId||old?.at>now-1500)return;
+return {visitId,at:now};
+});
+if(!claim.committed)return res.json({success:true,counted:claim.snapshot.val()?.visitId===visitId,views:Number((await video.child("views").get()).val())||0});
+const result=await video.child("views").transaction(n=>(Number(n)||0)+1);
+if(!result.committed)return res.sendStatus(503);
+res.json({success:true,counted:true,views:result.snapshot.val()});
+}catch{return res.sendStatus(503)}
+});
+setInterval(()=>{for(const [actor,events] of viewRequests)if(events.at(-1)<Date.now()-60000)viewRequests.delete(actor)},60000).unref();
+
 // Mirror small card fields only when the corresponding RTDB feed is enabled.
 function videoCardSummary(v){
 if(!v||v.terminated||v.private||v.visibility==="private"||v.visibility==="unlisted"||v.banned||(!v.premiere&&v.scheduledAt>Date.now()))return null;
-const fields="title channelId channelName ownerId uploaded publishedAt thumbnail thumbnailFileId serverBase videoType likes dislikes views madeForKids premiumOnly liveStream endedAt collaboratorChannelIds tags videoWidth videoHeight premiere scheduledAt isShort".split(" ");
+const fields="title channelId channelName ownerId uploaded publishedAt thumbnail thumbnailFileId serverBase videoType likes dislikes views madeForKids premiumOnly liveStream endedAt collaboratorChannelIds tags videoWidth videoHeight durationSeconds duration premiere scheduledAt isShort".split(" ");
 const card={};
 for(const k of fields)if(v[k]!=null)card[k]=v[k];
 card.description=String(v.description||"").slice(0,320);
