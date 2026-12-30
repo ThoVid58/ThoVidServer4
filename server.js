@@ -951,7 +951,7 @@ app.get("/health", (req, res) => {
     res.json({
         ok: true,
         service: "ThoVid Google Drive Server",
-        studioTools:true,mediaCleanupVersion: 2,
+        socialV2:true,studioTools:true,mediaCleanupVersion: 2,
         uptimeSeconds: Math.round(process.uptime()),
         memoryBytes: process.memoryUsage().rss,
         activeUploads,
@@ -1057,7 +1057,7 @@ app.get("/upload/status/:uploadId", async (req, res) => {
         }
 
         const thumbnailMeta = await findExistingThumbnail(uploadId);
-        await makePublic(videoMeta.id);
+        // Keep video media private to the Drive service.
         if (thumbnailMeta?.id) await makePublic(thumbnailMeta.id);
         const result = buildUploadResult({
             uploadId,
@@ -1225,7 +1225,7 @@ async function processUploadJob(job) {
 
     rememberUploadState(uploadId, { status: "saving" });
     // Never publish a Firebase video record until Drive confirms the file is readable.
-    await makePublic(videoMeta.id);
+    // Keep video media private to the Drive service.
 
     let thumbnailMeta = await findExistingThumbnail(uploadId);
     let thumbnailFileId = thumbnailMeta?.id || null;
@@ -1319,7 +1319,7 @@ const recent=(viewRequests.get(actor)||[]).filter(at=>at>now-60000);
 if(recent.length>=45)return res.status(429).json({error:"Too many views."});
 recent.push(now);viewRequests.set(actor,recent);
 const db=firebaseAdmin.database(),video=db.ref("videos/"+id),v=(await video.get()).val();
-if(!v||v.private||v.visibility==="private"||v.terminated||v.banned||v.scheduledAt>now||!(v.driveFileId||v.videoUrl))return res.sendStatus(404);
+if(!await playable(v)||!(v.driveFileId||v.videoUrl))return res.sendStatus(404);
 if(v.premiumOnly&&(!user||user.uid!==v.ownerId&&!await requireActivePremium(user.uid)))return res.sendStatus(403);
 const viewer=crypto.createHash("sha256").update(id+":"+actor).digest("hex").slice(0,32);
 const receipt=db.ref("videoViewReceipts/"+id+"/"+viewer);
@@ -1328,9 +1328,15 @@ if(old?.visitId===visitId||old?.at>now-1500)return;
 return {visitId,at:now};
 });
 if(!claim.committed)return res.json({success:true,counted:claim.snapshot.val()?.visitId===visitId,views:Number((await video.child("views").get()).val())||0});
-const result=await video.child("views").transaction(n=>(Number(n)||0)+1);
+const day=new Date(now).toLocaleDateString("sv-SE",{timeZone:"America/Toronto"});
+const result=await video.transaction(item=>{
+ if(!item)return item;
+ item.views=(Number(item.views)||0)+1;
+ item.viewHistory={...item.viewHistory,[day]:(Number(item.viewHistory?.[day])||0)+1};
+ return item;
+});
 if(!result.committed)return res.sendStatus(503);
-res.json({success:true,counted:true,views:result.snapshot.val()});
+res.json({success:true,counted:true,views:result.snapshot.child("views").val()});
 }catch{return res.sendStatus(503)}
 });
 setInterval(()=>{for(const [actor,events] of viewRequests)if(events.at(-1)<Date.now()-60000)viewRequests.delete(actor)},60000).unref();
@@ -1381,6 +1387,31 @@ await db.ref("videoSummaryConfig/refreshed").set(Date.now());
 }
 last=(await target.get()).val()||{};
 db.ref("videos").on("value",snap=>{pending=snap.val()||{};void flush()},e=>console.warn("Card listener",e.message));
+}
+// Each scheduled publication is claimed once across replicas.
+async function publishScheduled(){
+ const db=firebaseAdmin.database(),now=Date.now();
+ const due=await db.ref("videos").orderByChild("scheduledAt").startAt(1).endAt(now).limitToFirst(50).get();
+ for(const [id,v] of Object.entries(due.val()||{})){
+  if(!await playable(v,true))continue;
+  const result=await db.ref("videos/"+id).transaction(item=>{
+   if(!item)return item;
+   if(item.scheduledAt!==v.scheduledAt||item.channelId!==v.channelId||unavailable(item)||item.private||["private","unlisted"].includes(item.visibility))return;
+   return {...item,publishedAt:item.scheduledAt,scheduledAt:null};
+  });
+  if(!result.committed||!result.snapshot.exists())continue;
+  const fans=(await db.ref("channelLikes/"+v.channelId).get()).val()||{},changes={};
+  for(const [uid,fan] of Object.entries(fans)){
+   if(uid===v.ownerId||fan?.notificationsEnabled===false)continue;
+   changes["users/"+uid+"/notifications/scheduled_"+id]={type:"new_video",title:"New video posted",message:String(v.title||"New video").slice(0,160),videoId:id,channelId:v.channelId,senderUid:v.ownerId,createdAt:now,read:false};
+  }
+  if(Object.keys(changes).length)await db.ref().update(changes);
+ }
+}
+if(firebaseAdminReady){
+ let busy=false;
+ const run=async()=>{if(busy)return;busy=true;try{await publishScheduled()}catch(e){console.warn("Scheduled publication",e.message)}finally{busy=false}};
+ setInterval(run,60000).unref();setTimeout(run,5000).unref();
 }
 startCardMirror().catch(e=>console.warn("Card feed unavailable",e.message));
 const partSessions=new Map();
@@ -1557,6 +1588,34 @@ const {action,id,key,value}=req.body;
 const valid=x=>typeof x==="string"&&/^[a-zA-Z0-9_-]{1,128}$/.test(x);
 if(!valid(id)||!valid(key))return res.sendStatus(400);
 const read=async p=>(await db.ref(p).get()).val();
+if(action==="postLimit"){
+ if(!await acceptSocialPost(user.uid,key==="chat"))return res.status(429).json({error:"Please wait before posting."});
+ return res.json({success:true});
+}
+if(action==="username"){
+ if(!/^[a-z0-9_]{3,30}$/.test(key))return res.sendStatus(400);
+ const channels=db.ref("channels");
+ await channels.get();
+ const result=await channels.transaction(all=>{
+  if(!all)return all;
+  if(!all[id]||all[id].ownerId!==user.uid||unavailable(all[id]))return;
+  if(Object.entries(all).some(([cid,c])=>cid!==id&&String(c?.username||"").toLowerCase()===key))return;
+  all[id].username=key;return all;
+ });
+ if(!result.committed||result.snapshot.child(id+"/username").val()!==key)return res.status(409).json({error:"Username unavailable."});
+ return res.json({success:true});
+}
+if(action==="report"){
+ const fields={video:["videoId"],channel:["channelId"],comment:value?.gameId?["gameId","commentId"]:["videoId","commentId",...(value?.replyId?["replyId"]:[])],post:["channelId","postId"]};
+ const required=Object.hasOwn(fields,key)?fields[key]:null;
+ if(!required||!required.every(k=>valid(value?.[k]))||!value.reason)return res.sendStatus(400);
+ const target=Object.fromEntries(required.map(k=>[k,value[k]]));
+ const now=Date.now();
+ const signature=crypto.createHash("sha256").update(JSON.stringify([user.uid,key,target,Math.floor(now/86400000)])).digest("hex");
+ const record={...target,reportedBy:user.uid,reportType:key,reason:String(value.reason).slice(0,180),details:String(value.details||"").slice(0,1000),createdAt:now,status:"pending"};
+ const result=await db.ref("videoReports/"+signature).transaction(old=>old?undefined:record);
+ return res.json({success:true,duplicate:!result.committed});
+}
 if(action==="chatAccess"){
 const live=await read("liveStreams/"+id);
 if(!live||live.status==="ended")return res.sendStatus(404);
@@ -1591,6 +1650,10 @@ res.json({success:true});
 
 app.post(
     "/upload",
+    async (req,res,next)=>{
+        try { req.uploadOwner=(await getBearerUser(req)).uid; next(); }
+        catch { res.status(401).json({success:false,retryable:false,error:"Please sign in again."}); }
+    },
     beginUploadReceive,
     upload.fields([
         { name: "video", maxCount: 1 },
@@ -1662,7 +1725,7 @@ setInterval(() => {
 // Security: never allow anyone to delete an arbitrary Google Drive file ID.
 async function isAuthorizedMediaDeleter(user) {
     if (!user || !firebaseAdminReady) return false;
-    if (String(user.email || "").toLowerCase() === "thomaxthan4@gmail.com") return true;
+    if (user.email_verified && String(user.email || "").toLowerCase() === "thomaxthan4@gmail.com") return true;
     const snap = await firebaseAdmin.database().ref("moderators/" + user.uid).get();
     return snap.exists() && snap.val() === true;
 }
@@ -1988,7 +2051,15 @@ function verifyPremiumStreamTicket(ticket, expectedFileId) {
     }
 }
 
-const premiumVideoLookupCache = new Map();
+function unavailable(item){
+    return !item || item.terminated || (item.banned && !(Number(item.ban?.expiresAt)>0 && Number(item.ban.expiresAt)<=Date.now()));
+}
+async function playable(v,shared=false){
+    if(unavailable(v)||v.private||v.visibility==="private"||v.scheduledAt>Date.now()||!v.channelId)return false;
+    if(shared&&v.visibility==="unlisted")return false;
+    const c=(await firebaseAdmin.database().ref("channels").child(v.channelId).get()).val();
+    return !unavailable(c)&&!!v.ownerId&&c.ownerId===v.ownerId;
+}
 const premiumVideoLookupInflight = new Map();
 // Looks one video up by its Drive ID. The old code downloaded the ENTIRE
 // /videos tree from Firebase every 30 seconds per file. This uses an indexed
@@ -2001,8 +2072,6 @@ async function findVideoRecordByDriveId(fileId) {
         throw error;
     }
     const key = String(fileId);
-    const cached = premiumVideoLookupCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.video;
     if (premiumVideoLookupInflight.has(key)) return premiumVideoLookupInflight.get(key);
 
     const lookup = (async () => {
@@ -2030,10 +2099,16 @@ async function findVideoRecordByDriveId(fileId) {
                 }
             }
         }
-        if (premiumVideoLookupCache.size >= 2000) {
-            premiumVideoLookupCache.delete(premiumVideoLookupCache.keys().next().value);
+        if(!found){
+            // Legacy records only have a canonical media URL.
+            const hosts=["thovid-server","thoserver-2","thovidserver-3","thovidserver4","thovidserver5","thovidserver6","thovidsevrer7","thovidsever8","thovidserver9"];
+            for(const host of hosts){
+                const url="https://"+host+".onrender.com/stream/"+key;
+                const rows=await firebaseAdmin.database().ref("videos").orderByChild("videoUrl").equalTo(url).limitToFirst(1).get();
+                rows.forEach(child=>{if(!child.val().driveFileId)found={...child.val(),key:child.key}});
+                if(found)break;
+            }
         }
-        premiumVideoLookupCache.set(key, { video: found, expiresAt: Date.now() + (found ? 180000 : 60000) });
         return found;
     })().finally(() => premiumVideoLookupInflight.delete(key));
 
@@ -2145,7 +2220,7 @@ async function handleDriveStream(req, res, headOnly = false, low = false) {
         }
 
         const videoRecord = await findVideoRecordByDriveId(fileId);
-        if(videoRecord?.premiere&&Number(videoRecord.scheduledAt)>Date.now())return res.set("Cache-Control","no-store").status(403).send("This premiere has not started.");
+        if(!await playable(videoRecord))return res.set("Cache-Control","no-store").status(403).send("This premiere has not started.");
         if (videoRecord?.premiumOnly === true) {
             const ticket = verifyPremiumStreamTicket(req.query.ticket, fileId);
             if (!ticket) {
@@ -2170,14 +2245,8 @@ async function handleDriveStream(req, res, headOnly = false, low = false) {
             if (!videoRecord || videoRecord.banned || meta.mimeType !== "video/mp4") return res.status(404).end();
             return await streamLow(req,res,d,fileId);
         }
-        const cacheable=videoRecord&&!videoRecord.premiumOnly&&!videoRecord.private&&!videoRecord.banned&&!videoRecord.terminated&&!(videoRecord.scheduledAt>Date.now())&&!["private","unlisted"].includes(videoRecord.visibility);
         const etag='"'+fileId+'-'+meta.size+'-'+Date.parse(meta.modified)+'"';
-        res.set("Cache-Control",cacheable?"public, max-age=604800, immutable":"private, no-store");
-        if(cacheable){
-            res.set("ETag",etag);
-            res.set("X-Thovid-Cache","public-video");
-            if(req.headers["if-none-match"]===etag)return res.status(304).end();
-        }
+        res.set("Cache-Control","private, no-store");
         const range = parseSingleByteRange(req.headers["if-range"]&&req.headers["if-range"]!==etag?null:req.headers.range, meta.size);
 
         if (range?.invalid) {
@@ -2361,7 +2430,7 @@ async function removeUnavailableThoVidAds(){
 app.get("/thovid-ads/admin-list",async(req,res)=>{
     try{
         const admin=await getBearerUser(req);
-        if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});
+        if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});
         const db=firebaseAdmin.database();
         const [requestsSnap,activeAds]=await Promise.all([db.ref("thovidAdRequests").get(),removeUnavailableThoVidAds()]);
         const requests=Object.entries(requestsSnap.val()||{}).map(([id,v])=>({id,...v})).filter(v=>v&&v.status!=="CANCELLED").sort((a,b)=>b.createdAt-a.createdAt);
@@ -2371,7 +2440,7 @@ app.get("/thovid-ads/admin-list",async(req,res)=>{
 app.post("/thovid-ads/admin-remove",async(req,res)=>{
     try{
         const admin=await getBearerUser(req);
-        if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});
+        if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});
         const adId=String(req.body?.adId||"").trim();
         if(!/^[A-Za-z0-9_-]{1,128}$/.test(adId))return res.status(400).json({success:false,error:"Invalid ad ID."});
         const db=firebaseAdmin.database(),adRef=db.ref("siteContent/thovidAds/"+adId),ad=(await adRef.get()).val();
@@ -2398,11 +2467,11 @@ Object.assign(ad,saved.snapshot.val());
     return ad;
 }
 app.post("/thovid-ads/admin-activate",async(req,res)=>{
-    try{const admin=await getBearerUser(req);if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const requestId=String(req.body?.requestId||"");const ref=firebaseAdmin.database().ref("thovidAdRequests/"+requestId),request=(await ref.get()).val();if(!request||request.status!=="PENDING_PAYMENT")return res.status(404).json({success:false,error:"Pending ad request not found."});const ad=await activateThoVidAd(request.videoId,Number(request.hours),requestId,admin.uid);return res.json({success:true,ad});}
+    try{const admin=await getBearerUser(req);if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const requestId=String(req.body?.requestId||"");const ref=firebaseAdmin.database().ref("thovidAdRequests/"+requestId),request=(await ref.get()).val();if(!request||request.status!=="PENDING_PAYMENT")return res.status(404).json({success:false,error:"Pending ad request not found."});const ad=await activateThoVidAd(request.videoId,Number(request.hours),requestId,admin.uid);return res.json({success:true,ad});}
     catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not activate ad."});}
 });
 app.post("/thovid-ads/admin-add",async(req,res)=>{
-    try{const admin=await getBearerUser(req);if(String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const videoId=String(req.body?.videoId||"");const hours=Number(req.body?.hours);const ad=await activateThoVidAd(videoId,hours,"",admin.uid);return res.json({success:true,ad});}
+    try{const admin=await getBearerUser(req);if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL)return res.status(403).json({success:false,error:"ThoVid administrator access required."});const videoId=String(req.body?.videoId||"");const hours=Number(req.body?.hours);const ad=await activateThoVidAd(videoId,hours,"",admin.uid);return res.json({success:true,ad});}
     catch(error){res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not activate ad."});}
 });
 app.get("/premium/config", (req, res) => {
@@ -2508,7 +2577,7 @@ app.post("/premium/admin-remove", async (req, res) => {
             return res.status(503).json({ success:false, error:"Firebase Admin is not configured." });
         }
         const admin = await getBearerUser(req);
-        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
+        if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL) {
             return res.status(403).json({ success:false, error:"ThoVid administrator access required." });
         }
         const uid = String(req.body?.uid || "").trim();
@@ -2547,7 +2616,7 @@ app.post("/premium/admin-remove", async (req, res) => {
 app.post("/premium/admin-grant", async (req, res) => {
     try {
         const admin = await getBearerUser(req);
-        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
+        if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL) {
             return res.status(403).json({ success: false, error: "ThoVid administrator access required." });
         }
         if (!firebaseAdminReady) return res.status(503).json({ success: false, error: "Firebase Admin is not configured." });
@@ -2610,7 +2679,7 @@ app.post("/premium/admin-update-expiry", async (req, res) => {
     try {
         if (!firebaseAdminReady) return res.status(503).json({ success:false, error:"Firebase Admin is not configured." });
         const admin = await getBearerUser(req);
-        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
+        if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL) {
             return res.status(403).json({ success:false, error:"ThoVid administrator access required." });
         }
         const uid = String(req.body?.uid || "").trim();
@@ -2664,7 +2733,7 @@ app.get("/premium/profile/:uid", async (req, res) => {
 app.get("/premium/admin-list", async (req, res) => {
     try {
         const admin = await getBearerUser(req);
-        if (String(admin.email || "").toLowerCase() !== PREMIUM_ADMIN_EMAIL) {
+        if(!admin.email_verified || String(admin.email||"").toLowerCase()!==PREMIUM_ADMIN_EMAIL) {
             return res.status(403).json({ success: false, error: "ThoVid administrator access required." });
         }
         const db = firebaseAdmin.database();
@@ -2723,7 +2792,7 @@ async function getBearerUser(req) {
     const header = String(req.headers.authorization || "");
     const match = /^Bearer\s+(.+)$/i.exec(header);
     if (!match) throw new Error("Sign in is required.");
-    return firebaseAdmin.auth().verifyIdToken(match[1]);
+    return firebaseAdmin.auth().verifyIdToken(match[1],true);
 }
 
 // Channel artwork is stored in a dedicated Google Drive folder per username.
@@ -2848,7 +2917,7 @@ app.post(["/profile/upload-artwork","/v2/profile/upload-artwork"], channelArtwor
         const channel = (await channelRef.get()).val();
         if (!channel || String(channel.ownerId || "") !== String(user.uid))
             return res.status(403).json({success:false,error:"Only the channel owner can change this artwork."});
-        if (channel.terminated === true || (channel.banned === true && Number(channel.ban?.expiresAt || 0) > Date.now()))
+        if (unavailable(channel))
             return res.status(403).json({success:false,error:"This channel cannot change its artwork while it is unavailable."});
         const username = safeChannelUsername(channel.username || channel.name || user.uid);
         const folderId = await getChannelArtworkFolder(channelId, username);
@@ -2873,7 +2942,7 @@ app.post(["/profile/upload-artwork","/v2/profile/upload-artwork"], channelArtwor
         let cleanupPending=false;
         const saved=await channelRef.transaction(current=>{
             if (!current || current.ownerId!==user.uid || current.terminated ||
-                (current.banned && Number(current.ban?.expiresAt)>Date.now()) ||
+                unavailable(current) ||
                 artworkId(current,kind)!==previousFileId) return;
             return {...current,[urlField]:imageUrl,[fileField]:newFileId,[urlField+"DriveFolderId"]:folderId};
         });
@@ -2979,7 +3048,7 @@ app.head("/games/:gameId/play", async (req,res) => {
         const id=String(req.params.gameId||"");
         if (!validThoVidGameId(id)) return res.status(400).end();
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
-        if (!game || game.status!=="published" || !game.driveFileId) return res.status(404).end();
+        if (unavailable(game) || game.status!=="published" || !game.driveFileId) return res.status(404).end();
         const meta=await (await getDrive()).files.get({fileId:game.driveFileId,fields:"id,trashed"});
         if (meta.data?.trashed) return res.status(404).end();
         res.set({
@@ -3000,7 +3069,7 @@ app.get("/games/:gameId/play", async (req,res) => {
         const id=String(req.params.gameId||"");
         if(!validThoVidGameId(id)) return res.status(400).send("Invalid game ID.");
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
-        if(!game||game.status!=="published"||!game.driveFileId) return res.status(404).send("Game not found.");
+        if(unavailable(game)||game.status!=="published"||!game.driveFileId) return res.status(404).send("Game not found.");
         const upstream=await (await getDrive()).files.get({fileId:game.driveFileId,alt:"media"},{responseType:"stream"});
         res.set({"Content-Type":"text/html; charset=utf-8","Content-Security-Policy":"sandbox allow-scripts allow-forms allow-pointer-lock allow-popups; default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; frame-ancestors https://thovid58.github.io","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Cache-Control":"no-store"});
         upstream.data.on("error",error=>{console.error("Game stream:",error.message);if(!res.headersSent)res.status(502);res.end();});
@@ -3009,10 +3078,10 @@ app.get("/games/:gameId/play", async (req,res) => {
 });
 app.get("/games/:gameId/stats", async (req,res) => {
     try {
-        const user=await getBearerUser(req), id=String(req.params.gameId||"");
+        const user=req.headers.authorization?await getBearerUser(req):null, id=String(req.params.gameId||"");
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
-        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
-        const vote=(await firebaseAdmin.database().ref("gameVotes/"+id+"/"+user.uid).get()).val()||null;
+        if(unavailable(game)||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        const vote=user?(await firebaseAdmin.database().ref("gameVotes/"+id+"/"+user.uid).get()).val()||null:null;
         return res.set("Cache-Control","no-store").json({success:true,stats:{views:Number(game.views)||0,likes:Number(game.likes)||0,dislikes:Number(game.dislikes)||0},vote});
     } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not load game stats."}); }
 });
@@ -3020,7 +3089,7 @@ app.post("/games/:gameId/view", async (req,res) => {
     try {
         const user=await getBearerUser(req), id=String(req.params.gameId||""), gameRef=firebaseAdmin.database().ref("games/"+id);
         const game=(await gameRef.get()).val();
-        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        if(unavailable(game)||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
         // Each actual open gets a unique visit ID. Retries across backup servers
         // reuse that ID, so one visit cannot be counted more than once.
         const visitId=String(req.body?.visitId||crypto.randomUUID()).slice(0,80);
@@ -3036,13 +3105,21 @@ app.post("/games/:gameId/vote", async (req,res) => {
         const user=await getBearerUser(req), id=String(req.params.gameId||""), vote=String(req.body?.vote||"");
         if(!["like","dislike","none"].includes(vote)) return res.status(400).json({success:false,error:"Vote must be like, dislike, or none."});
         const gameRef=firebaseAdmin.database().ref("games/"+id), game=(await gameRef.get()).val();
-        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        if(unavailable(game)||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
         const voteRef=firebaseAdmin.database().ref("gameVotes/"+id+"/"+user.uid);
-        const oldSnap=await voteRef.get(), old=oldSnap.val()||null, next=vote==="none"?null:vote;
-        if(old!==next){
-            if(next===null) await voteRef.remove(); else await voteRef.set(next);
-            const dl=(next==="like"?1:0)-(old==="like"?1:0), dd=(next==="dislike"?1:0)-(old==="dislike"?1:0);
-            await gameRef.transaction(g=>{if(!g)return g;g.likes=Math.max(0,(Number(g.likes)||0)+dl);g.dislikes=Math.max(0,(Number(g.dislikes)||0)+dd);return g;});
+        const next=vote==="none"?null:vote;
+        // Recalculate from authoritative votes. Recheck after concurrent commits.
+        await voteRef.set(next);
+        const votes=voteRef.parent;
+        for(let attempt=0;attempt<5;attempt++){
+            const snapshot=await votes.get();
+            const values=Object.values(snapshot.val()||{});
+            const likes=values.filter(x=>x==="like").length,dislikes=values.filter(x=>x==="dislike").length;
+            const result=await gameRef.transaction(g=>g&&g.status==="published"?{...g,likes,dislikes}:undefined);
+            if(!result.committed)return res.sendStatus(404);
+            const latest=Object.values((await votes.get()).val()||{});
+            if(latest.filter(x=>x==="like").length===likes&&latest.filter(x=>x==="dislike").length===dislikes)break;
+            if(attempt===4)return res.sendStatus(503);
         }
         return res.json({success:true,vote:next});
     } catch(error) { return res.status(error.httpStatus||500).json({success:false,error:error.message||"Could not save vote."}); }
@@ -3052,7 +3129,7 @@ app.get("/games/:gameId/comments", async (req,res) => {
         await getBearerUser(req);
         const id=String(req.params.gameId||"");
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
-        if(!game||game.status!=="published")return res.status(404).json({success:false,error:"Game not found."});
+        if(unavailable(game)||game.status!=="published")return res.status(404).json({success:false,error:"Game not found."});
         const comments=(await firebaseAdmin.database().ref("gameComments/"+id).get()).val()||{};
         return res.set("Cache-Control","no-store").json({success:true,comments});
     }catch(error){return res.status(error.httpStatus||(error.message==="Sign in is required."?401:500)).json({success:false,error:error.message||"Could not load comments."});}
@@ -3063,7 +3140,7 @@ app.post("/games/:gameId/comments", async (req,res) => {
         if(!text||text.length>1000) return res.status(400).json({success:false,error:"Comment must be 1–1,000 characters."});
         if(!await acceptSocialPost(user.uid))return res.status(429).json({success:false,error:"Please wait before posting another comment."});
         const game=(await firebaseAdmin.database().ref("games/"+id).get()).val();
-        if(!game||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
+        if(unavailable(game)||game.status!=="published") return res.status(404).json({success:false,error:"Game not found."});
         const channels=(await firebaseAdmin.database().ref("channels").get()).val()||{};
         const channelEntry=Object.entries(channels).find(([,channel])=>channel&&String(channel.ownerId||"")===String(user.uid)&&channel.terminated!==true);
         const channel=channelEntry?channelEntry[1]:null;
@@ -3119,7 +3196,7 @@ app.post("/games/:gameId/ban-delete", async (req,res) => {
 
         // The ThoVid Games folder is shared by all games, so delete only this game's file.
         const updates={};
-        for (const path of ["games/"+id,"gameViews/"+id,"gameVotes/"+id,"gameComments/"+id]) updates[path]=null;
+        for (const path of ["games/"+id,"gameViews/"+id,"gameViewVisits/"+id,"gameVotes/"+id,"gameComments/"+id]) updates[path]=null;
         await db.ref().update(updates);
 
         return res.set("Cache-Control","no-store").json({success:true,deleted:true,driveFileDeleted:!!driveFileId,gameId:id});
@@ -3133,7 +3210,7 @@ app.delete("/games/:gameId", async (req,res) => {
     try {
         if (!firebaseAdminReady) return res.status(503).json({success:false,error:"Firebase Admin is not configured."});
         const user=await getBearerUser(req);
-        if (!(await requireActivePremium(user.uid))) return res.status(403).json({success:false,error:"An active ThoVid Premium membership is required to delete your published games."});
+
         const id=String(req.params.gameId||"").trim();
         if (!validThoVidGameId(id)) return res.status(400).json({success:false,error:"Invalid game ID."});
         const db=firebaseAdmin.database(), gameRef=db.ref("games/"+id), snap=await gameRef.get();
@@ -3151,7 +3228,7 @@ app.delete("/games/:gameId", async (req,res) => {
             } catch(error) { if(statusOf(error)!==404) throw error; }
         }
         const updates={};
-        for(const path of ["games/"+id,"gameViews/"+id,"gameVotes/"+id,"gameComments/"+id])updates[path]=null;
+        for(const path of ["games/"+id,"gameViews/"+id,"gameViewVisits/"+id,"gameVotes/"+id,"gameComments/"+id])updates[path]=null;
         await db.ref().update(updates);
         return res.set("Cache-Control","no-store").json({success:true,deleted:true,gameId:id});
     } catch(error) {
@@ -3880,7 +3957,7 @@ async function processLiveRecording(streamId) {
         }
 
         if (!saved?.id) throw new Error("Google Drive did not confirm the final MP4.");
-        await makePublic(saved.id);
+        // Keep video media private to the Drive service.
 
         const streamBase=String(job.serverBase || process.env.RENDER_EXTERNAL_URL || (process.env.RENDER_EXTERNAL_HOSTNAME ? "https://"+process.env.RENDER_EXTERNAL_HOSTNAME : "https://thovid-server.onrender.com")).replace(/\/+$/,"");
         const now = Date.now();
@@ -3963,7 +4040,7 @@ async function getLiveChunkContext(streamId, user, req) {
         throw error;
     }
     const live = liveSnap.val();
-    if (live.ownerId !== user.uid && user.email !== LIVE_ADMIN_EMAIL) {
+    if (live.ownerId !== user.uid && ( !user.email_verified || user.email !== LIVE_ADMIN_EMAIL )) {
         const error = new Error("You cannot save this livestream.");
         error.httpStatus = 403;
         throw error;
@@ -4004,7 +4081,7 @@ app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), asyn
             return res.status(400).json({success:false,error:"Invalid recording segment."});
         }
         const context = await getLiveChunkContext(streamId, user, req);
-        if (context.manifest.ownerId !== user.uid && user.email !== LIVE_ADMIN_EMAIL) {
+        if (context.manifest.ownerId !== user.uid && ( !user.email_verified || user.email !== LIVE_ADMIN_EMAIL )) {
             return res.status(403).json({success:false,error:"Recording owner mismatch."});
         }
         const prior = context.chunks[String(index)];
@@ -4061,7 +4138,7 @@ app.post("/live/recording/finalize/:streamId", async (req,res) => {
         const liveSnap = await firebaseAdmin.database().ref("liveStreams").child(streamId).get();
         if (!liveSnap.exists()) return res.status(404).json({success:false,error:"Livestream not found."});
         const live = liveSnap.val();
-        if (live.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+        if (live.ownerId !== user.uid && ( !user.email_verified || user.email !== "thomaxthan4@gmail.com" )) {
             return res.status(403).json({success:false,error:"You cannot finalize this recording."});
         }
         const ref = liveRecordingRef(streamId);
@@ -4094,7 +4171,7 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
         const snap = await liveRecordingRef(streamId).get();
         if (!snap.exists()) return res.status(404).json({success:false,error:"Recording not found."});
         const job = snap.val();
-        if (job.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+        if (job.ownerId !== user.uid && ( !user.email_verified || user.email !== "thomaxthan4@gmail.com" )) {
             return res.status(403).json({success:false,error:"Not allowed."});
         }
         // Returning to the recording status page retries a previously interrupted
@@ -4121,7 +4198,7 @@ app.post("/live/create", async (req, res) => {
         const channelId = String(req.body?.channelId || "").slice(0, 150);
         if (!channelId) return res.status(400).json({ success:false, error:"A channel is required." });
         const channelSnap = await firebaseAdmin.database().ref("channels").child(channelId).get();
-        if (!channelSnap.exists() || (channelSnap.val()?.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com")) {
+        if (unavailable(channelSnap.val()) || (channelSnap.val()?.ownerId !== user.uid && ( !user.email_verified || user.email !== "thomaxthan4@gmail.com" ))) {
             return res.status(403).json({ success:false, error:"You can only start a livestream from your own channel." });
         }
 
@@ -4256,7 +4333,7 @@ app.post("/live/end/:streamId", async (req, res) => {
         const ref = firebaseAdmin.database().ref("liveStreams").child(streamId);
         const snap = await ref.get();
         if (!snap.exists()) return res.status(404).json({success:false,error:"Live stream not found."});
-        if (snap.val().ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
+        if (snap.val().ownerId !== user.uid && ( !user.email_verified || user.email !== "thomaxthan4@gmail.com" )) {
             return res.status(403).json({success:false,error:"You cannot end this stream."});
         }
         await thovidMarkLiveEnded(streamId, "api-end-request");
@@ -4311,9 +4388,9 @@ app.post("/party-watch/create", async (req, res) => {
         await requirePartyWatchPremium(user);
         const roomId = crypto.randomBytes(16).toString("hex");
         const room = {
-            roomId, hostUid:user.uid, hostName:String(user.name || user.email || "Host").slice(0,80),
+            roomId, hostUid:user.uid, hostName:String(user.name || "Host").slice(0,80),
             status:"active", createdAt:Date.now(),
-            participants:{ [user.uid]:{ uid:user.uid, name:String(user.name || user.email || "Host").slice(0,80), joinedAt:Date.now(), role:"host" } },
+            participants:{ [user.uid]:{ uid:user.uid, name:String(user.name || "Host").slice(0,80), joinedAt:Date.now(), role:"host" } },
             messages:{}, selectedVideo:null, playback:{ paused:true, currentTime:0, updatedAt:Date.now(), updatedBy:user.uid }
         };
         await firebaseAdmin.database().ref("partyWatchRooms").child(roomId).set(room);
@@ -4330,7 +4407,7 @@ app.post("/party-watch/:roomId/join", async (req, res) => {
             const error = new Error("This Party Watch room is full (6 people maximum, including the host)."); error.httpStatus=409; throw error;
         }
         await ref.child("participants").child(user.uid).set({
-            uid:user.uid, name:String(user.name || user.email || "ThoVid user").slice(0,80),
+            uid:user.uid, name:String(user.name || "ThoVid user").slice(0,80),
             joinedAt:participants[user.uid]?.joinedAt || Date.now(),
             role:room.hostUid===user.uid ? "host" : "member"
         });
@@ -4346,7 +4423,7 @@ app.post("/party-watch/:roomId/invite", async (req, res) => {
         const recipientUid=String(req.body?.recipientUid || "").trim();
         if (!/^[A-Za-z0-9_-]{10,150}$/.test(recipientUid)) { const e=new Error("Enter a valid ThoVid user ID.");e.httpStatus=400;throw e; }
         if (recipientUid===user.uid) { const e=new Error("You are already the host.");e.httpStatus=400;throw e; }
-        const senderName=String(user.name || user.email || "A ThoVid Premium member").slice(0,80);
+        const senderName=String(user.name || "A ThoVid Premium member").slice(0,80);
         const notificationRef=firebaseAdmin.database().ref("users").child(recipientUid).child("notifications").push();
         await notificationRef.set({
             title:"Party Watch invitation",
@@ -4367,7 +4444,7 @@ app.post("/party-watch/:roomId/message", async (req, res) => {
         if (!message) { const e=new Error("Message cannot be empty.");e.httpStatus=400;throw e; }
         if(!await acceptSocialPost(user.uid,true))return res.status(429).json({error:"Please wait before sending another message."});
         const item=ref.child("messages").push();
-        await item.set({uid:user.uid,name:String(user.name || user.email || "ThoVid user").slice(0,80),text:message,createdAt:Date.now()});
+        await item.set({uid:user.uid,name:String(user.name || "ThoVid user").slice(0,80),text:message,createdAt:Date.now()});
         res.set("Cache-Control","no-store").json({success:true,messageId:item.key});
     } catch (error) { partyWatchError(res,error); }
 });
@@ -4382,7 +4459,7 @@ app.post("/party-watch/:roomId/video", async (req, res) => {
         const snap=await firebaseAdmin.database().ref("videos").child(videoId).get();
         if (!snap.exists()) { const e=new Error("That video could not be found.");e.httpStatus=404;throw e; }
         const video=snap.val() || {};
-        if (video.terminated || video.banned) { const e=new Error("That video is unavailable.");e.httpStatus=403;throw e; }
+        if (!await playable(video,true)) { const e=new Error("That video is unavailable.");e.httpStatus=403;throw e; }
         await ref.child("selectedVideo").set({
             videoId, title:String(video.title || "Untitled").slice(0,160),
             thumbnail:String(video.thumbnailUrl || video.thumbnail || video.thumbnailURL || "").slice(0,1500),
@@ -4539,7 +4616,7 @@ wss.on("connection", (ws, request) => {
                 return;
             }
             try {
-                const decoded = await firebaseAdmin.auth().verifyIdToken(String(message.token));
+                const decoded = await firebaseAdmin.auth().verifyIdToken(String(message.token),true);
                 const snap = await firebaseAdmin.database().ref("liveStreams").child(message.streamId).get();
                 if (!snap.exists()) throw liveError("Live stream does not exist.", "missing");
                 const session = snap.val();
@@ -4556,7 +4633,7 @@ wss.on("connection", (ws, request) => {
                 liveRooms.set(message.streamId,room);
 
                 if (message.role === "publisher") {
-                    if (session.ownerId !== decoded.uid && decoded.email !== LIVE_ADMIN_EMAIL) throw liveError("Only the stream owner can publish.", "forbidden");
+                    if (session.ownerId !== decoded.uid && ( !decoded.email_verified || decoded.email !== LIVE_ADMIN_EMAIL )) throw liveError("Only the stream owner can publish.", "forbidden");
                     // Reconnect: a half-dead old socket is replaced instead of blocking the creator.
                     if (room.publisher && room.publisher.ws !== ws) { try { room.publisher.ws.terminate(); } catch {} }
                     client = {id:crypto.randomBytes(8).toString("hex"),uid:decoded.uid,role:"publisher",streamId:message.streamId,ws};
