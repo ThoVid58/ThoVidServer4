@@ -3674,6 +3674,7 @@ app.get("/live/config", (req, res) => {
     res.json({
         enabled: firebaseAdminReady,
         signalingPath: LIVE_WS_PATH,
+        whip: firebaseAdminReady,
         maxViewers: MAX_LIVE_VIEWERS,
         transport: "WebRTC peer-to-peer",
         iceServers: getLiveIceServers(),
