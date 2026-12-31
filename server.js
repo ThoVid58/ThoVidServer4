@@ -179,7 +179,7 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Headers",
         requestedHeaders || "Authorization, Content-Type, Range, Accept, X-Requested-With, X-ThoVid-Upload-Id");
     res.setHeader("Access-Control-Expose-Headers",
-        "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, X-Thovid-Cache");
+        "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag, Location, Link, Accept-Patch, X-Thovid-Cache");
     res.setHeader("Access-Control-Max-Age", "86400");
     if (req.headers["access-control-request-private-network"] === "true") {
         res.setHeader("Access-Control-Allow-Private-Network", "true");
@@ -3675,6 +3675,7 @@ app.get("/live/config", (req, res) => {
         enabled: firebaseAdminReady,
         signalingPath: LIVE_WS_PATH,
         whip: firebaseAdminReady,
+        obsHttp: firebaseAdminReady,
         maxViewers: MAX_LIVE_VIEWERS,
         transport: "WebRTC peer-to-peer",
         iceServers: getLiveIceServers(),
@@ -4116,91 +4117,216 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
 // Final MP4 conversion runs in the background after Drive has acknowledged every segment.
 
 
-// WHIP signaling only. The creator's browser receives OBS media directly.
-const obsControl = new WebSocket.Server({ noServer:true, maxPayload:65536 });
+// OBS WHIP signaling. The browser receives the media; Render relays signaling only.
+// HTTPS polling and WebSocket clients share one authenticated session registry.
+const obsControl = new WebSocket.Server({ noServer:true, maxPayload:256*1024 });
 const obsSessions = new Map();
-obsControl.on("connection", ws => {
-    let key, session;
-    ws.on("error",()=>ws.terminate());
-    const expiry = setTimeout(() => ws.terminate(), 20000);
-    ws.once("close", () => {
-        clearTimeout(expiry);
-        if (!session) return;
-        obsSessions.delete(key);
-        session.fail?.(410);
-    });
-    ws.once("message", async raw => {
-        try {
-            const {token, channelId} = JSON.parse(raw);
-            const user = await firebaseAdmin.auth().verifyIdToken(token);
-            if (!channelId || typeof channelId !== "string" || /[.#$\[\]\/]/.test(channelId)) throw Error();
-            const channel = await firebaseAdmin.database().ref("channels").child(channelId).get();
-            if (channel.val()?.ownerId !== user.uid) throw Error();
-            if (ws.readyState !== WebSocket.OPEN) return;
-            for (const existing of obsSessions.values()) {
-                if (existing.uid === user.uid && existing.ws.readyState === WebSocket.OPEN)
-                    return ws.close(1008, "An OBS session is already open.");
-            }
-            clearTimeout(expiry);
-            key = crypto.randomBytes(32).toString("hex");
-            session = {uid:user.uid, ws, expires:Date.now()+900000};
-            obsSessions.set(key, session);
-            ws.on("message", data => {
-                let msg;
-                try { msg = JSON.parse(data); } catch { return ws.close(1008); }
-                if (msg.type === "ping") return wsSend(ws,{type:"pong"});
-                if (msg.type === "answer" && session.answer) session.answer(msg.sdp);
-            });
-            wsSend(ws, {type:"ready", key});
-        } catch { ws.close(1008, "Sign in and select your own channel."); }
-    });
-});
-setInterval(() => {
-    for (const s of obsSessions.values()) {
-        if (Date.now() > s.expires) s.ws.close(1000, "OBS session expired.");
-    }
-},30000).unref();
-
-function obsSession(req,res,next) {
-    res.set("Cache-Control","no-store");
-    const key = /^Bearer ([a-f0-9]{64})$/i.exec(req.get("authorization") || "")?.[1];
-    const s = obsSessions.get(key);
-    if (!s || Date.now()>s.expires || s.ws.readyState!==WebSocket.OPEN) return res.sendStatus(401);
-    req.obs = s;
-    next();
+const obsHttpSessions = new Map();
+const OBS_IDLE_MS = 90000;
+function obsAlive(s) {
+    return !!s && !s.closed && Date.now() <= s.expires &&
+        Date.now()-s.lastSeen <= OBS_IDLE_MS &&
+        (!s.ws || s.ws.readyState === WebSocket.OPEN);
 }
-app.post("/live/whip", obsSession, express.text({type:"application/sdp",limit:"48kb"}), (req,res) => {
-    const s = req.obs;
-    if (s.id) return res.sendStatus(409);
-    if (!req.is("application/sdp")) return res.sendStatus(415);
-    if (typeof req.body!=="string" || !/^v=0/.test(req.body) || !/^m=video /m.test(req.body)) return res.sendStatus(400);
-    s.id = crypto.randomBytes(16).toString("hex");
-    const timer = setTimeout(()=>s.fail?.(504),12000);
-    function finish() {
-        clearTimeout(timer);
-        s.fail = s.answer = null;
+function obsNotify(s,message) {
+    if (s.ws) { wsSend(s.ws,message); return; }
+    const event = {...message,seq:++s.seq};
+    s.events.push(event);
+    if (s.events.length>128) s.events.shift();
+    s.wake?.();
+}
+function obsCloseSession(s,reason="OBS session ended.") {
+    if (!s || s.closed) return;
+    s.closed=true;
+    obsNotify(s,{type:"ended",message:reason});
+    obsSessions.delete(s.key);
+    if (s.controlId) obsHttpSessions.delete(s.controlId);
+    s.fail?.(410);
+    if (s.ws?.readyState === WebSocket.OPEN) s.ws.close(1000,"OBS session ended.");
+}
+function obsError(status,message) { const e=new Error(message); e.httpStatus=status; return e; }
+async function obsAuthorize(token,channelId) {
+    if (!firebaseAdminReady) throw obsError(503,"Account verification is unavailable on this server.");
+    let user;
+    try { user=await firebaseAdmin.auth().verifyIdToken(token); }
+    catch { throw obsError(401,"Sign in again. Your ThoVid session could not be verified."); }
+    if (typeof channelId!=="string" || !channelId || channelId.length>150 || /[.#$\[\]\/]/.test(channelId))
+        throw obsError(400,"Select a valid ThoVid channel.");
+    let channel;
+    try { channel=await firebaseAdmin.database().ref("channels").child(channelId).child("ownerId").get(); }
+    catch { throw obsError(503,"Channel verification is temporarily unavailable."); }
+    if (channel.val()!==user.uid) throw obsError(403,"You must select a channel owned by your account.");
+    return user;
+}
+function obsCreateSession(user,channelId,ws,replaceActive=false) {
+    for(const s of obsSessions.values()) {
+        if (!obsAlive(s)) obsCloseSession(s,"OBS session expired.");
+        else if(s.uid===user.uid) {
+            if(s.id && !replaceActive) throw obsError(409,"An OBS stream is already connected. End it or use Reset OBS key.");
+            obsCloseSession(s,"A new OBS key was requested.");
+        }
     }
-    s.fail = status => {
-        finish();
-        if (!res.destroyed) res.sendStatus(status);
-        s.ws.close(1000,"OBS negotiation failed.");
-    };
-    res.once("close",()=>{ if (!res.writableEnded) s.fail?.(410); });
-    s.answer = sdp => {
-        if (typeof sdp!=="string" || !sdp.startsWith("v=0")) return s.fail(406);
-        finish();
-        s.expires = Infinity;
-        res.status(201).set("Location",requestBaseUrl(req)+"/live/whip/"+s.id)
-            .type("application/sdp").send(sdp);
-    };
-    wsSend(s.ws,{type:"offer",sdp:req.body});
+    const key=crypto.randomBytes(32).toString("hex");
+    const s={key,uid:user.uid,channelId,ws,expires:Date.now()+900000,lastSeen:Date.now(),events:[],seq:0};
+    if(!ws) {
+        s.controlId=crypto.randomBytes(16).toString("hex");
+        s.controlKey=crypto.randomBytes(32).toString("hex");
+        obsHttpSessions.set(s.controlId,s);
+    }
+    obsSessions.set(key,s);
+    return s;
+}
+obsControl.on("connection",ws=>{
+    let session;
+    ws.on("error",()=>ws.terminate());
+    const expiry=setTimeout(()=>ws.terminate(),25000);
+    ws.once("close",()=>{clearTimeout(expiry);obsCloseSession(session);});
+    ws.once("message",async raw=>{
+        try {
+            const {token,channelId,replaceActive}=JSON.parse(raw);
+            const user=await obsAuthorize(token,channelId);
+            if(ws.readyState!==WebSocket.OPEN)return;
+            session=obsCreateSession(user,channelId,ws,replaceActive===true);
+            clearTimeout(expiry);
+            ws.on("message",raw=>{
+                let msg;
+                try{msg=JSON.parse(raw);}catch{return ws.close(1008);}
+                session.lastSeen=Date.now();
+                if(msg.type==="ping")return wsSend(ws,{type:"pong"});
+                if(msg.type==="answer"&&session.answer)session.answer(msg.sdp);
+                if(msg.type==="reject"&&session.fail)session.fail(406);
+            });
+            wsSend(ws,{type:"ready",key:session.key,iceServers:getLiveIceServers(),obsVersion:2});
+        } catch(error) {
+            const message=error.httpStatus?error.message:"OBS authorization failed. Try signing in again.";
+            wsSend(ws,{type:"error",message,status:error.httpStatus||500});
+            ws.close(1008,message.slice(0,100));
+        }
+    });
 });
-app.delete("/live/whip/:id", obsSession, (req,res) => {
-    if (req.obs.id!==req.params.id) return res.sendStatus(404);
+setInterval(()=>{
+    for(const s of obsSessions.values()) if(!obsAlive(s)) obsCloseSession(s,"OBS session expired or the creator disconnected.");
+},15000).unref();
+
+// The OBS key is for ingest only. The separate control key is for the creator's
+// browser. Neither is placed in a URL query, stored in Firebase, or logged.
+app.post("/live/obs/session",async(req,res)=>{
+    res.set("Cache-Control","no-store");
+    try {
+        const token=/^Bearer\s+(.+)$/i.exec(req.get("authorization")||"")?.[1];
+        const channelId=req.body?.channelId;
+        const user=await obsAuthorize(token,channelId);
+        const s=obsCreateSession(user,channelId,null,req.body?.replaceActive===true);
+        res.status(201).json({key:s.key,controlId:s.controlId,controlKey:s.controlKey,iceServers:getLiveIceServers(),obsVersion:2});
+    }catch(error){
+        res.status(error.httpStatus||500).json({error:error.httpStatus?error.message:"Could not create an OBS key."});
+    }
+});
+function obsHttpAuth(req,res,next){
+    res.set("Cache-Control","no-store");
+    const s=obsHttpSessions.get(req.params.controlId);
+    const token=/^Bearer ([a-f0-9]{64})$/i.exec(req.get("authorization")||"")?.[1];
+    if(!s || token!==s.controlKey)return res.status(401).json({error:"OBS session expired or its control key is invalid."});
+    if(!obsAlive(s)){obsCloseSession(s,"OBS session expired.");return res.status(410).json({error:"OBS session expired. Generate a new key."});}
+    s.lastSeen=Date.now();
+    req.obs=s;next();
+}
+app.get("/live/obs/session/:controlId/events",obsHttpAuth,(req,res)=>{
+    const s=req.obs;
+    const after=Math.max(0,Math.min(s.seq,Number(req.query.after)||0));
+    s.events=s.events.filter(event=>event.seq>after);
+    if(s.wake) return res.status(409).json({error:"Another OBS event request is still open."});
+    let timer;
+    const finish=()=>{
+        clearTimeout(timer);
+        if(s.wake===finish)s.wake=null;
+        if(!res.destroyed&&!res.writableEnded)res.json({events:s.events.filter(event=>event.seq>after)});
+    };
+    if(s.events.length)return finish();
+    s.wake=finish;
+    timer=setTimeout(finish,18000);
+    res.once("close",()=>{clearTimeout(timer);if(s.wake===finish)s.wake=null;});
+});
+app.post("/live/obs/session/:controlId/answer",obsHttpAuth,(req,res)=>{
+    const s=req.obs;
+    if(!s.answer)return res.status(409).json({error:"OBS no longer has a pending connection."});
+    if(req.body?.type==="reject")s.fail?.(406);
+    else if(typeof req.body?.sdp==="string")s.answer(req.body.sdp);
+    else return res.status(400).json({error:"Invalid OBS answer."});
+    res.status(204).end();
+});
+app.delete("/live/obs/session/:controlId",obsHttpAuth,(req,res)=>{
+    res.status(204).end();
+    obsCloseSession(req.obs,"Creator disconnected OBS.");
+});
+
+function obsSession(req,res,next){
+    res.set("Cache-Control","no-store");
+    const key=/^Bearer ([a-f0-9]{64})$/i.exec(req.get("authorization")||"")?.[1];
+    const s=obsSessions.get(key);
+    if(!obsAlive(s)){
+        if(s)obsCloseSession(s,"OBS session expired.");
+        return res.status(401).set("WWW-Authenticate","Bearer").send("OBS key is invalid or expired. Generate a new key in ThoVid.");
+    }
+    req.obs=s;next();
+}
+function obsIceLinks(){
+    return getLiveIceServers().flatMap(server=>(Array.isArray(server.urls)?server.urls:[server.urls]).flatMap(url=>{
+        if(typeof url!=="string"||!/^(stun|turn|turns):[^\s<>"\x00-\x1f]+$/i.test(url))return [];
+        const link='<'+url+'>; rel="ice-server"';
+        if(/^stun:/i.test(url))return [link];
+        if(typeof server.username!=="string"||typeof server.credential!=="string")return [];
+        return [link+'; username='+JSON.stringify(server.username)+'; credential='+JSON.stringify(server.credential)+'; credential-type="password"'];
+    }));
+}
+app.post("/live/whip",obsSession,express.text({type:"application/sdp",limit:"96kb"}),(req,res)=>{
+    const s=req.obs;
+    if(s.id)return res.status(409).send("This OBS key is already connected. Generate a new key.");
+    if(!req.is("application/sdp"))return res.sendStatus(415);
+    if(typeof req.body!=="string"||!/^v=0/.test(req.body)||!/^m=video /m.test(req.body))return res.status(400).send("OBS must offer a video track.");
+    s.id=crypto.randomBytes(16).toString("hex");
+    s.remoteUfrag=req.body.match(/^a=ice-ufrag:([^\r\n]+)/m)?.[1];
+    s.etag='"'+s.id+'"';
+    const timer=setTimeout(()=>s.fail?.(504),28000);
+    function finish(){clearTimeout(timer);s.fail=s.answer=null;}
+    s.fail=status=>{
+        finish();
+        const reason=status===504?"Browser did not answer the OBS video offer in time.":status===406?"Browser rejected the OBS video offer.":"OBS connection was cancelled.";
+        if(!res.destroyed&&!res.writableEnded)res.status(status).send(reason);
+        console.warn("OBS WHIP negotiation failed:",status);
+        obsCloseSession(s,reason);
+    };
+    res.once("close",()=>{if(!res.writableEnded)s.fail?.(410);});
+    s.answer=sdp=>{
+        if(typeof sdp!=="string"||!sdp.startsWith("v=0")||sdp.length>128*1024)return s.fail(406);
+        finish();
+        s.expires=Infinity;
+        const links=obsIceLinks();
+        if(links.length)res.set("Link",links.join(", "));
+        res.status(201).set({"Location":requestBaseUrl(req)+"/live/whip/"+s.id,"ETag":s.etag,"Accept-Patch":"application/trickle-ice-sdpfrag"})
+            .type("application/sdp").send(Buffer.from(sdp,"utf8"));
+        console.info("OBS WHIP answer delivered");
+    };
+    obsNotify(s,{type:"offer",sdp:req.body});
+});
+app.patch("/live/whip/:id",obsSession,express.text({type:"application/trickle-ice-sdpfrag",limit:"48kb"}),(req,res)=>{
+    const s=req.obs;
+    if(s.id!==req.params.id||s.answer)return res.sendStatus(404);
+    if(!req.is("application/trickle-ice-sdpfrag"))return res.sendStatus(415);
+    if(req.get("if-match")==="*")return res.status(422).send("ICE restarts require a new OBS key.");
+    if(req.get("if-match")&&req.get("if-match")!==s.etag)return res.sendStatus(412);
+    if(typeof req.body!=="string")return res.sendStatus(400);
+    const ufrags=[...req.body.matchAll(/^a=ice-ufrag:([^\r\n]+)/gm)].map(m=>m[1]);
+    if(s.remoteUfrag&&ufrags.some(ufrag=>ufrag!==s.remoteUfrag))return res.sendStatus(422);
+    obsNotify(s,{type:"ice",fragment:req.body});
+    res.status(204).end();
+});
+app.delete("/live/whip/:id",obsSession,(req,res)=>{
+    if(req.obs.id!==req.params.id)return res.sendStatus(404);
     res.status(200).end();
-    wsSend(req.obs.ws,{type:"ended"});
-    req.obs.ws.close();
+    obsCloseSession(req.obs,"OBS stopped streaming.");
 });
+
 
 app.post("/live/create", async (req, res) => {
     try {
