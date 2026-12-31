@@ -3676,6 +3676,8 @@ app.get("/live/config", (req, res) => {
         signalingPath: LIVE_WS_PATH,
         whip: firebaseAdminReady,
         obsHttp: firebaseAdminReady,
+        obsVersion: 3,
+        obsKeyLifetimeSeconds: 86400,
         maxViewers: MAX_LIVE_VIEWERS,
         transport: "WebRTC peer-to-peer",
         iceServers: getLiveIceServers(),
@@ -4122,7 +4124,8 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
 const obsControl = new WebSocket.Server({ noServer:true, maxPayload:256*1024 });
 const obsSessions = new Map();
 const obsHttpSessions = new Map();
-const OBS_IDLE_MS = 90000;
+const OBS_IDLE_MS = 300000;
+const OBS_KEY_MS = 24*60*60*1000;
 function obsAlive(s) {
     return !!s && !s.closed && Date.now() <= s.expires &&
         Date.now()-s.lastSeen <= OBS_IDLE_MS &&
@@ -4143,6 +4146,14 @@ function obsCloseSession(s,reason="OBS session ended.") {
     if (s.controlId) obsHttpSessions.delete(s.controlId);
     s.fail?.(410);
     if (s.ws?.readyState === WebSocket.OPEN) s.ws.close(1000,"OBS session ended.");
+}
+function obsResetAttempt(s,reason) {
+    if(!s || s.closed)return;
+    s.id=null;
+    s.etag=null;
+    s.remoteUfrag=null;
+    s.expires=Date.now()+OBS_KEY_MS;
+    obsNotify(s,{type:"attempt-ended",message:reason,expiresAt:s.expires});
 }
 function obsError(status,message) { const e=new Error(message); e.httpStatus=status; return e; }
 async function obsAuthorize(token,channelId) {
@@ -4167,7 +4178,7 @@ function obsCreateSession(user,channelId,ws,replaceActive=false) {
         }
     }
     const key=crypto.randomBytes(32).toString("hex");
-    const s={key,uid:user.uid,channelId,ws,expires:Date.now()+900000,lastSeen:Date.now(),events:[],seq:0};
+    const s={key,uid:user.uid,channelId,ws,expires:Date.now()+OBS_KEY_MS,lastSeen:Date.now(),events:[],seq:0};
     if(!ws) {
         s.controlId=crypto.randomBytes(16).toString("hex");
         s.controlKey=crypto.randomBytes(32).toString("hex");
@@ -4188,6 +4199,7 @@ obsControl.on("connection",ws=>{
             if(ws.readyState!==WebSocket.OPEN)return;
             session=obsCreateSession(user,channelId,ws,replaceActive===true);
             clearTimeout(expiry);
+            ws.on("pong",()=>{session.lastSeen=Date.now();});
             ws.on("message",raw=>{
                 let msg;
                 try{msg=JSON.parse(raw);}catch{return ws.close(1008);}
@@ -4195,8 +4207,9 @@ obsControl.on("connection",ws=>{
                 if(msg.type==="ping")return wsSend(ws,{type:"pong"});
                 if(msg.type==="answer"&&session.answer)session.answer(msg.sdp);
                 if(msg.type==="reject"&&session.fail)session.fail(406);
+                if(msg.type==="retry"){if(session.fail)session.fail(410);else obsResetAttempt(session,"OBS connection reset.");}
             });
-            wsSend(ws,{type:"ready",key:session.key,iceServers:getLiveIceServers(),obsVersion:2});
+            wsSend(ws,{type:"ready",key:session.key,iceServers:getLiveIceServers(),obsVersion:3,expiresAt:session.expires});
         } catch(error) {
             const message=error.httpStatus?error.message:"OBS authorization failed. Try signing in again.";
             wsSend(ws,{type:"error",message,status:error.httpStatus||500});
@@ -4205,7 +4218,10 @@ obsControl.on("connection",ws=>{
     });
 });
 setInterval(()=>{
-    for(const s of obsSessions.values()) if(!obsAlive(s)) obsCloseSession(s,"OBS session expired or the creator disconnected.");
+    for(const s of obsSessions.values()) {
+        if(!obsAlive(s)) obsCloseSession(s,"OBS session expired or the creator disconnected.");
+        else if(s.ws?.readyState===WebSocket.OPEN)s.ws.ping();
+    }
 },15000).unref();
 
 // The OBS key is for ingest only. The separate control key is for the creator's
@@ -4217,7 +4233,7 @@ app.post("/live/obs/session",async(req,res)=>{
         const channelId=req.body?.channelId;
         const user=await obsAuthorize(token,channelId);
         const s=obsCreateSession(user,channelId,null,req.body?.replaceActive===true);
-        res.status(201).json({key:s.key,controlId:s.controlId,controlKey:s.controlKey,iceServers:getLiveIceServers(),obsVersion:2});
+        res.status(201).json({key:s.key,controlId:s.controlId,controlKey:s.controlKey,iceServers:getLiveIceServers(),obsVersion:3,expiresAt:s.expires});
     }catch(error){
         res.status(error.httpStatus||500).json({error:error.httpStatus?error.message:"Could not create an OBS key."});
     }
@@ -4253,6 +4269,12 @@ app.post("/live/obs/session/:controlId/answer",obsHttpAuth,(req,res)=>{
     if(req.body?.type==="reject")s.fail?.(406);
     else if(typeof req.body?.sdp==="string")s.answer(req.body.sdp);
     else return res.status(400).json({error:"Invalid OBS answer."});
+    res.status(204).end();
+});
+app.post("/live/obs/session/:controlId/retry",obsHttpAuth,(req,res)=>{
+    const s=req.obs;
+    if(s.fail)s.fail(410);
+    else obsResetAttempt(s,"OBS connection reset.");
     res.status(204).end();
 });
 app.delete("/live/obs/session/:controlId",obsHttpAuth,(req,res)=>{
@@ -4294,7 +4316,7 @@ app.post("/live/whip",obsSession,express.text({type:"application/sdp",limit:"96k
         const reason=status===504?"Browser did not answer the OBS video offer in time.":status===406?"Browser rejected the OBS video offer.":"OBS connection was cancelled.";
         if(!res.destroyed&&!res.writableEnded)res.status(status).send(reason);
         console.warn("OBS WHIP negotiation failed:",status);
-        obsCloseSession(s,reason);
+        obsResetAttempt(s,reason);
     };
     res.once("close",()=>{if(!res.writableEnded)s.fail?.(410);});
     s.answer=sdp=>{
@@ -4324,7 +4346,7 @@ app.patch("/live/whip/:id",obsSession,express.text({type:"application/trickle-ic
 app.delete("/live/whip/:id",obsSession,(req,res)=>{
     if(req.obs.id!==req.params.id)return res.sendStatus(404);
     res.status(200).end();
-    obsCloseSession(req.obs,"OBS stopped streaming.");
+    obsResetAttempt(req.obs,"OBS stopped streaming.");
 });
 
 
