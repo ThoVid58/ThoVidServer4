@@ -4115,6 +4115,92 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
 // Final MP4 conversion runs in the background after Drive has acknowledged every segment.
 
 
+// WHIP signaling only. The creator's browser receives OBS media directly.
+const obsControl = new WebSocket.Server({ noServer:true, maxPayload:65536 });
+const obsSessions = new Map();
+obsControl.on("connection", ws => {
+    let key, session;
+    ws.on("error",()=>ws.terminate());
+    const expiry = setTimeout(() => ws.terminate(), 20000);
+    ws.once("close", () => {
+        clearTimeout(expiry);
+        if (!session) return;
+        obsSessions.delete(key);
+        session.fail?.(410);
+    });
+    ws.once("message", async raw => {
+        try {
+            const {token, channelId} = JSON.parse(raw);
+            const user = await firebaseAdmin.auth().verifyIdToken(token);
+            if (!channelId || typeof channelId !== "string" || /[.#$\[\]\/]/.test(channelId)) throw Error();
+            const channel = await firebaseAdmin.database().ref("channels").child(channelId).get();
+            if (channel.val()?.ownerId !== user.uid) throw Error();
+            if (ws.readyState !== WebSocket.OPEN) return;
+            for (const existing of obsSessions.values()) {
+                if (existing.uid === user.uid && existing.ws.readyState === WebSocket.OPEN)
+                    return ws.close(1008, "An OBS session is already open.");
+            }
+            clearTimeout(expiry);
+            key = crypto.randomBytes(32).toString("hex");
+            session = {uid:user.uid, ws, expires:Date.now()+900000};
+            obsSessions.set(key, session);
+            ws.on("message", data => {
+                let msg;
+                try { msg = JSON.parse(data); } catch { return ws.close(1008); }
+                if (msg.type === "ping") return wsSend(ws,{type:"pong"});
+                if (msg.type === "answer" && session.answer) session.answer(msg.sdp);
+            });
+            wsSend(ws, {type:"ready", key});
+        } catch { ws.close(1008, "Sign in and select your own channel."); }
+    });
+});
+setInterval(() => {
+    for (const s of obsSessions.values()) {
+        if (Date.now() > s.expires) s.ws.close(1000, "OBS session expired.");
+    }
+},30000).unref();
+
+function obsSession(req,res,next) {
+    res.set("Cache-Control","no-store");
+    const key = /^Bearer ([a-f0-9]{64})$/i.exec(req.get("authorization") || "")?.[1];
+    const s = obsSessions.get(key);
+    if (!s || Date.now()>s.expires || s.ws.readyState!==WebSocket.OPEN) return res.sendStatus(401);
+    req.obs = s;
+    next();
+}
+app.post("/live/whip", obsSession, express.text({type:"application/sdp",limit:"48kb"}), (req,res) => {
+    const s = req.obs;
+    if (s.id) return res.sendStatus(409);
+    if (!req.is("application/sdp")) return res.sendStatus(415);
+    if (typeof req.body!=="string" || !/^v=0/.test(req.body) || !/^m=video /m.test(req.body)) return res.sendStatus(400);
+    s.id = crypto.randomBytes(16).toString("hex");
+    const timer = setTimeout(()=>s.fail?.(504),12000);
+    function finish() {
+        clearTimeout(timer);
+        s.fail = s.answer = null;
+    }
+    s.fail = status => {
+        finish();
+        if (!res.destroyed) res.sendStatus(status);
+        s.ws.close(1000,"OBS negotiation failed.");
+    };
+    res.once("close",()=>{ if (!res.writableEnded) s.fail?.(410); });
+    s.answer = sdp => {
+        if (typeof sdp!=="string" || !sdp.startsWith("v=0")) return s.fail(406);
+        finish();
+        s.expires = Infinity;
+        res.status(201).set("Location",requestBaseUrl(req)+"/live/whip/"+s.id)
+            .type("application/sdp").send(sdp);
+    };
+    wsSend(s.ws,{type:"offer",sdp:req.body});
+});
+app.delete("/live/whip/:id", obsSession, (req,res) => {
+    if (req.obs.id!==req.params.id) return res.sendStatus(404);
+    res.status(200).end();
+    wsSend(req.obs.ws,{type:"ended"});
+    req.obs.ws.close();
+});
+
 app.post("/live/create", async (req, res) => {
     try {
         const user = await getBearerUser(req);
@@ -4487,6 +4573,10 @@ const wss = new WebSocket.Server({ noServer:true, maxPayload: 1024 * 1024 });
 server.on("upgrade", (request, socket, head) => {
     let pathname = "";
     try { pathname = new URL(request.url, "http://localhost").pathname; } catch {}
+    if (pathname === "/live/obs") {
+        if (!THOVID_ALLOWED_ORIGINS.has(request.headers.origin)) return socket.destroy();
+        return obsControl.handleUpgrade(request,socket,head,ws=>obsControl.emit("connection",ws));
+    }
     if (pathname !== LIVE_WS_PATH) {
         socket.destroy();
         return;
