@@ -960,7 +960,8 @@ app.get("/health", (req, res) => {
         pendingUploads: countPendingUploads(),
         receivingUploads,
         maxPendingUploads: MAX_PENDING_UPLOADS,
-        liveRecordingQueueVersion: 2,
+        liveRecordingQueueVersion: LIVE_QUEUE_VERSION,
+        liveQueueScan: {...liveQueueScanDiagnostic},
         liveRecordingWorkers: [...liveRecordingWorkers],
         liveRendersWaiting: liveRenderWaiters.length,
         activeLiveRenders,
@@ -3699,7 +3700,21 @@ const liveRecordingChunkUpload = multer({
 const liveRecordingWorkers = new Set();
 // Queue v2 uses a Firebase lease, not an instance-local Set, as the authority.
 // New state names are deliberately not picked up by old workers' startup scan.
-const LIVE_QUEUE_VERSION = 2;
+const LIVE_QUEUE_VERSION = 3;
+function normalizedLiveMime(value){
+    const mime=String(value||"").trim().toLowerCase().split(";")[0];
+    return mime==="video/mp4"||mime==="video/webm"?mime:"";
+}
+function declaredLiveMime(req){return normalizedLiveMime(req.body?.mimeType)||normalizedLiveMime(req.file?.mimetype);}
+function detectLiveContainer(file){
+    const fd=fs.openSync(file,"r");
+    try{
+        const header=Buffer.alloc(32),length=fs.readSync(fd,header,0,header.length,0);
+        if(length>=8&&header.toString("ascii",4,8)==="ftyp")return "video/mp4";
+        if(length>=4&&header.readUInt32BE(0)===0x1a45dfa3)return "video/webm";
+        return "";
+    }finally{fs.closeSync(fd);}
+}
 const LIVE_RENDER_LEASE_MS = 180000;
 const LIVE_RENDER_HEARTBEAT_MS = 30000;
 const LIVE_LEGACY_RENDER_GRACE_MS = 6 * 60 * 60 * 1000;
@@ -3857,6 +3872,7 @@ async function recoverLiveRecordingFolders(){
         if(legacy.length&&await legacyRecordingFleetIsSafe()){
             for(const [id,previous] of legacy){
                 await liveRecordingRef(id).transaction(job=>{
+                    if(job===null)return null;
                     if(!job||job.status!==previous.status||job.updatedAt!==previous.updatedAt||Number(job.renderLease?.expiresAt||0)>Date.now())return;
                     return {...job,status:"queued",queueVersion:LIVE_QUEUE_VERSION,queuedAt:job.queuedAt||job.endedAt||Date.now(),retryAt:0,updatedAt:Date.now(),error:null};
                 },undefined,false);
@@ -3890,7 +3906,7 @@ async function recoverLiveRecordingFolders(){
                     return {...(job||{}),streamId:id,ownerId:live.ownerId,ownerEmail:live.ownerEmail||"",
                         channelId:live.channelId,title:live.title||"Live stream",description:live.description||"",
                         folderId:chosen,videoId:job?.videoId||videoId,serverBase:job?.serverBase||live.serverBase||"",
-                        mimeType:job?.mimeType||decl.mimeType||"video/webm",startedAt:Number(live.createdAt||now),
+                        mimeType:normalizedLiveMime(job?.mimeType)||normalizedLiveMime(decl.mimeType)||"",startedAt:Number(live.createdAt||now),
                         endedAt:Number(live.endedAt||now),thumbnail:decl.thumbnail||"",sourceMode:decl.sourceMode||"",
                         chunks,chunkCount:Number(decl.chunkCount),queueVersion:LIVE_QUEUE_VERSION,status:"queued",
                         queuedAt:now,retryAt:0,error:null,updatedAt:now,recoveredFromDrive:true};
@@ -3918,18 +3934,22 @@ async function recoverLiveRecordingFolders(){
     }
 }
 let liveQueueScanRunning=false;
+const liveQueueScanDiagnostic={lastScanAt:0,eligibleCount:0,recordingCount:0,result:"not-started"};
 async function scanLiveRecordingQueue(){
     if(!firebaseAdminReady||liveQueueScanRunning||liveRecordingWorkers.size)return;
     liveQueueScanRunning=true;
     try{
         const jobs=(await firebaseAdmin.database().ref("liveRecordings").get()).val()||{};
         const eligible=Object.entries(jobs).filter(([id,job])=>validLiveId(id)&&liveQueueEligible(job));
-        eligible.sort((a,b)=>Number(a[1].status==="complete")-Number(b[1].status==="complete") ||
-            Number(a[1].queuedAt||a[1].endedAt||0)-Number(b[1].queuedAt||b[1].endedAt||0));
+        Object.assign(liveQueueScanDiagnostic,{lastScanAt:Date.now(),eligibleCount:eligible.length,recordingCount:Object.keys(jobs).length,result:eligible.length?"claiming":"idle"});
+        // Favor ready, never-attempted jobs; old failed conversions may retry later.
+        const rank=job=>job.status==="complete"?3:job.status==="queued"&&!Number(job.retryCount||0)?0:job.status==="queued"?1:2;
+        eligible.sort((a,b)=>rank(a[1])-rank(b[1]) || Number(a[1].queuedAt||a[1].endedAt||0)-Number(b[1].queuedAt||b[1].endedAt||0));
         for(const [id] of eligible){
-            if(await processLiveRecording(id)!==false)break;
+            if(await processLiveRecording(id)!==false){liveQueueScanDiagnostic.result="attempt-finished";break;}
+            liveQueueScanDiagnostic.result="claim-skipped";
         }
-    }catch(error){console.warn("Live recording recovery scan failed:",error.message);}
+    }catch(error){Object.assign(liveQueueScanDiagnostic,{lastScanAt:Date.now(),result:"scan-error"});console.warn("Live recording recovery scan failed:",error.message);}
     finally{liveQueueScanRunning=false;}
 }
 function liveRecordingRef(streamId) {
@@ -3999,6 +4019,7 @@ async function processLiveRecording(streamId) {
         const ref = liveRecordingRef(streamId);
         lease = await claimLiveRecording(ref);
         if (!lease) { console.log("LIVE RECORDING CLAIM SKIPPED:",streamId); return false; }
+        liveQueueScanDiagnostic.result="claimed";
         console.log("LIVE RECORDING CLAIMED:",streamId,LIVE_RENDER_HOST);
         const job = lease.job;
 
@@ -4090,18 +4111,24 @@ async function processLiveRecording(streamId) {
         }
 
         if (!saved) {
-            const ext = /mp4/i.test(job.mimeType || "") ? "mp4" : "webm";
-            assembledPath = path.join(UPLOAD_DIR, "live-" + streamId + "-assembled." + ext);
+            // Fragments are not independent videos. Assemble in order and probe the real bytes,
+            // not the client-declared MIME (legacy recordings sometimes say text/plain).
+            assembledPath = path.join(UPLOAD_DIR, "live-" + streamId + "-assembled.bin");
             for (let i=0;i<chunks.length;i++) {
                 lease.checkLocal();
                 const media = await d.files.get({ fileId:chunks[i].fileId, alt:"media" }, { responseType:"stream" });
                 await pipelineAsync(media.data, fs.createWriteStream(assembledPath, { flags:i===0 ? "w" : "a" }));
+                if((i+1)%20===0||i+1===chunks.length)await lease.update({segmentsAssembled:i+1,updatedAt:Date.now()});
             }
             if (!fs.existsSync(assembledPath) || fs.statSync(assembledPath).size < 1024) {
                 throw new Error("The assembled recording is empty or incomplete.");
             }
 
-            await lease.update({stage:"converting",updatedAt:Date.now()});
+            const detectedMime=detectLiveContainer(assembledPath);
+            await lease.update({stage:"converting",segmentsAssembled:chunks.length,...(detectedMime?{mimeType:detectedMime}:{}),updatedAt:Date.now()});
+            console.log("LIVE RECORDING CONVERTING:",streamId,detectedMime||"auto-probe");
+            // FFmpeg remuxes compatible H.264/AAC without re-encoding the video;
+            // incompatible codecs are converted to a seekable H.264/AAC MP4.
             convertedPath = await convertVideoToMp4(assembledPath, 0);
             await lease.assert();
             if (path.extname(convertedPath).toLowerCase() !== ".mp4" ||
@@ -4227,7 +4254,7 @@ async function getLiveChunkContext(streamId, user, req) {
         manifest = {
             streamId, ownerId:live.ownerId, ownerEmail:live.ownerEmail || user.email || "",
             channelId:live.channelId, title:live.title || "Live stream",
-            description:live.description || "", mimeType:req.file?.mimetype || "video/webm",
+            description:live.description || "", mimeType:declaredLiveMime(req),
             folderId, videoId:firebaseAdmin.database().ref("videos").push().key,
             serverBase:(requestBaseUrl(req)).replace(/\/+$/,""),
             startedAt:Number(live.createdAt || Date.now()), status:"recording", chunks:{}
@@ -4292,7 +4319,7 @@ app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), asyn
         if (now - context.lastStatusWriteAt > 30000) {
             context.lastStatusWriteAt = now;
             await ref.update({
-                mimeType:context.manifest.mimeType || req.file.mimetype || "video/webm",
+                mimeType:declaredLiveMime(req)||normalizedLiveMime(context.manifest.mimeType)||"",
                 lastChunkAt:now, updatedAt:now
             });
         }
@@ -4317,7 +4344,7 @@ app.post("/live/recording/prepare/:streamId",async(req,res)=>{
             if(previous)return;
             return {ownerId:live.ownerId,channelId:live.channelId,chunkCount,declaredAt:Date.now(),
                 thumbnail:String(req.body?.thumbnail||"").slice(0,250000),sourceMode:String(req.body?.sourceMode||"").slice(0,40),
-                mimeType:String(req.body?.mimeType||"video/webm").slice(0,80)};
+                mimeType:normalizedLiveMime(req.body?.mimeType)};
         },undefined,false);
         const decl=result.snapshot.val();
         if(!decl||decl.ownerId!==live.ownerId||Number(decl.chunkCount)!==chunkCount)return res.status(409).json({success:false,error:"Recording declaration already exists with a different count."});
@@ -4347,17 +4374,19 @@ app.post("/live/recording/finalize/:streamId", async (req,res) => {
         if(declared&&Number(declared.chunkCount)!==chunkCount)return res.status(409).json({success:false,error:"Final segment count does not match the recording declaration."});
         // Idempotent acceptance: a repeated finalize never resets an active or completed job.
         const accepted=await ref.transaction(job=>{
+            if(job===null)return null;
             if(!job||job.ownerId!==live.ownerId)return;
             if(Number(job.chunkCount||0)>0&&job.status!=="recording")return;
             const now=Date.now();
             return {...job,status:"queued",queueVersion:LIVE_QUEUE_VERSION,chunkCount,
+                mimeType:normalizedLiveMime(req.body?.mimeType)||normalizedLiveMime(declared?.mimeType)||normalizedLiveMime(job.mimeType)||"",
                 queuedAt:now,endedAt:now,retryAt:0,
                 thumbnail:String(req.body?.thumbnail||"").slice(0,250000),
                 sourceMode:String(req.body?.sourceMode||"").slice(0,40),
                 updatedAt:now,error:null};
         },undefined,false);
         const current=accepted.snapshot.val();
-        if(!current||Number(current.chunkCount||0)!==chunkCount)return res.status(409).json({success:false,error:"Recording segment count does not match the saved queue."});
+        if(!current||current.ownerId!==live.ownerId||Number(current.chunkCount||0)!==chunkCount)return res.status(409).json({success:false,error:"Recording segment count does not match the saved queue."});
         liveChunkContext.delete(streamId);
         void scanLiveRecordingQueue();
         res.status(202).json({success:true,status:current.status,queueVersion:current.queueVersion||1,chunkExpected:chunkCount});
@@ -4377,6 +4406,7 @@ app.get("/live/recording/jobs", async(req,res)=>{
             .map(([streamId,job])=>({streamId,status:job.status,queueVersion:job.queueVersion||1,chunkExpected:job.chunkCount,
                 chunkCount:Object.keys(job.chunks||{}).length,stage:job.stage||null,worker:job.renderWorker||null,
                 title:job.title||"Live stream",videoId:job.videoId||null,error:job.error||null,endedAt:job.endedAt||0}));
+        if(jobs.some(job=>["queued","retry-wait","waiting-for-chunks","rendering"].includes(job.status)))void scanLiveRecordingQueue();
         res.set("Cache-Control","no-store").json({success:true,jobs});
     }catch(error){res.status(error.message==="Sign in is required."?401:500).json({success:false,error:error.message||"Could not read your recording queue."});}
 });
@@ -4397,7 +4427,7 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
             success:true,status:job.status,queueVersion:job.queueVersion||1,stage:job.stage||null,
             worker:job.renderWorker||null,queuedAt:job.queuedAt||null,retryAt:job.retryAt||null,
             chunkCount:Object.keys(job.chunks || {}).length,
-            chunkExpected:Number(job.chunkCount || 0),
+            chunkExpected:Number(job.chunkCount || 0),segmentsAssembled:Number(job.segmentsAssembled||0),
             fileId:job.fileId || null,fileName:job.fileName || null,
             videoId:job.videoId || null,error:job.error || null
         });
