@@ -336,7 +336,7 @@ function hasFastStartMp4(filePath) {
     }
 }
 
-function runFfmpeg(args, outputPath, mode, progress, signal) {
+function runFfmpeg(args, outputPath, mode, progress, signal, live=false) {
     return new Promise((resolve, reject) => {
         if(signal?.aborted)return reject(signal.reason||new Error("Recording stopped."));
         const child = spawn(ffmpegPath, ["-progress","pipe:2","-nostats",...args], {
@@ -345,10 +345,13 @@ function runFfmpeg(args, outputPath, mode, progress, signal) {
         let errorOutput = "";
         let settled = false;
         const startedAt = Date.now();
-        // Long enough for large Chromebook recordings on a small Render CPU,
-        // but finite so a wedged child cannot hold the upload slot forever.
-        const watchdog = setTimeout(() => {
+        let lastAdvance=startedAt,lastMediaTime=-1;
+        // A live render may take longer than 90 minutes on a small CPU.
+        // Stop stalled renders, not healthy renders that are still progressing.
+        const watchdog = setInterval(() => {
             if (settled) return;
+            const now=Date.now();
+            if(live?now-lastAdvance<15*60*1000&&now-startedAt<12*60*60*1000:now-startedAt<90*60*1000)return;
             settled = true;
             console.error("FFMPEG WATCHDOG TIMEOUT:", {
                 mode, minutes: Math.round((Date.now() - startedAt) / 60000),
@@ -357,8 +360,8 @@ function runFfmpeg(args, outputPath, mode, progress, signal) {
             child.kill("SIGKILL");
             finish();
             cleanup(outputPath);
-            reject(new Error(mode + " timed out after 90 minutes. The upload slot has been released; please retry."));
-        }, 90 * 60 * 1000);
+            reject(new Error(mode+(live?" stopped: no media progress for 15 minutes or 12-hour safety limit reached.":" timed out after 90 minutes.")));
+        }, 15000);
         const heartbeat = setInterval(() => {
             if (!settled) console.log("FFMPEG STILL RUNNING:", {
                 mode, seconds: Math.round((Date.now() - startedAt) / 1000)
@@ -374,7 +377,7 @@ function runFfmpeg(args, outputPath, mode, progress, signal) {
         child.stderr.on("data", chunk => {
             errorOutput = (errorOutput + chunk.toString()).slice(-12000);
 const elapsed=errorOutput.match(/out_time_us=\d+/g)?.at(-1);
-if(progress&&elapsed)progress(Number(elapsed.split("=")[1])/1e6);
+if(elapsed){const seconds=Number(elapsed.split("=")[1])/1e6;if(seconds>lastMediaTime){lastMediaTime=seconds;lastAdvance=Date.now();}if(progress)progress(seconds);}
         });
         child.once("error", error => {
             if (settled) return;
@@ -413,7 +416,7 @@ async function convertVideoToMp4(inputPath, priority = 1, inspected=null,uploadI
     console.log("VIDEO PROCESSING START:", { file:path.basename(inputPath), bytes:inputBytes });
     if (!ffmpegPath) throw new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy.");
 
-    const outputPath = `${inputPath}.converted.mp4`;
+    const outputPath = liveOptions?.outputPath || `${inputPath}.converted.mp4`;
     let streams = { videoCodec:null, audioCodec:null, pixelFormat:null, width:null, height:null, profile:null };
     try { streams = inspected?.videoCodec?inspected:await probeVideoStreams(inputPath); }
     catch (error) { console.warn("Video probe failed; using safe conversion:", error.message); }
@@ -464,7 +467,7 @@ return inputPath;
             ...(aacAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "160k"]),
             "-movflags", "+faststart",
             "-f", "mp4", outputPath
-        ], outputPath, "quality-preserving H.264 remux",progress,liveOptions?.signal);
+        ], outputPath, "quality-preserving H.264 remux",progress,liveOptions?.signal,!!liveOptions);
         console.log("VIDEO PROCESSING COMPLETE:", {
             mode:"h264-video-copy",
             seconds:Math.round((Date.now()-processingStartedAt)/1000),
@@ -478,21 +481,22 @@ return inputPath;
     // encode instead of the previous CRF 25 low-resolution conversion.
     const args = [
         "-y", "-hide_banner", "-loglevel", "warning",
-        // Let FFmpeg use the CPU quota Render actually grants this instance.
-        // Forcing one encoder/filter thread made long videos needlessly slow.
+        // Bound per-stream decoder/filter fan-out on memory-limited workers.
+        ...(liveOptions?["-threads","2","-filter_threads","1"]:[]),
         "-i", inputPath,
         "-map", "0:v:0", "-map", "0:a:0?",
         "-sn", "-dn",
         // H.264/yuv420p requires even dimensions. Some Chromebook/phone
         // recordings have odd dimensions (e.g. 1365x767), which FFmpeg rejects.
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-vf", liveOptions?"pad=ceil(iw/2)*2:ceil(ih/2)*2":"scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+        ...(liveOptions?["-threads:v","2","-x264-params","lookahead_threads=1"]:[]),
         "-pix_fmt", "yuv420p",
         ...(hasAudio ? ["-c:a", "aac", "-b:a", "160k"] : ["-an"]),
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
     // Only one libx264 encode at a time: it is the memory-hungry step.
-    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode",progress,liveOptions?.signal), priority);
+    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode",progress,liveOptions?.signal,!!liveOptions), priority);
     console.log("VIDEO PROCESSING COMPLETE:", {
         mode:"compatibility-transcode",
         seconds:Math.round((Date.now()-processingStartedAt)/1000),
@@ -3707,8 +3711,8 @@ const liveRecordingChunkUpload = multer({
 const liveRecordingWorkers = new Set();
 // Queue v2 uses a Firebase lease, not an instance-local Set, as the authority.
 // New state names are deliberately not picked up by old workers' startup scan.
-const LIVE_QUEUE_VERSION = 6;
-const LIVE_AUTO_RECOVERY_VERSION = 1;
+const LIVE_QUEUE_VERSION = 7;
+const LIVE_AUTO_RECOVERY_VERSION = 2;
 function normalizedLiveMime(value){
     const mime=String(value||"").trim().toLowerCase().split(";")[0];
     return mime==="video/mp4"||mime==="video/webm"?mime:"";
@@ -3775,6 +3779,7 @@ function liveQueueEligible(job, now = Date.now()) {
     if(job.status==="rendering"&&Number(job.queueVersion||0)>=2&&!job.renderLease)return false;
     if (job.status === "complete") return job.cleanupPending === true || Object.keys(job.chunks || {}).length > 0;
     if (job.status === "needs-attention" || Number(job.retryCount || 0) >= LIVE_RENDER_MAX_RETRIES) return false;
+    if(job.status==="retry-wait"&&job.cacheWorker&&job.cacheWorker!==LIVE_RENDER_HOST&&Number(job.retryAt||0)+45000>now)return false;
     if (["queued","rendering","retry-wait","waiting-for-chunks"].includes(job.status)) return Number(job.retryAt || 0) <= now;
     // A legacy worker cannot heartbeat. Do not steal its current job merely
     // because a new instance starts. Old orphaned jobs can be retried later.
@@ -4225,6 +4230,44 @@ async function verifyExistingLiveMp4(d, fileId, streamId, signal) {
 function recordingErrorMessage(error){
     return String(error?.message||error||"Unknown recording error").replace(/(access_token|refresh_token|client_secret|api_key|authorization)([=: ]+)[^\s&,;]+/gi,"$1$2[redacted]").replace(/Bearer\s+[^\s,;]+/gi,"Bearer [redacted]").slice(0,4000);
 }
+// Cache only fully assembled inputs and verified completed outputs. The source
+// fingerprint includes every ordered chunk ID and byte count; partial work is
+// never accepted as a completed checkpoint. Drive segments remain authoritative.
+const LIVE_CACHE_DIR=path.join(UPLOAD_DIR,"live-cache-v7");
+const LIVE_CACHE_TTL_MS=24*60*60*1000;
+const LIVE_CACHE_LIMIT_BYTES=2*1024*1024*1024;
+function liveCacheKey(streamId,chunks){
+    if(!chunks.length||chunks.some(c=>!validFileId(c.fileId)||!Number.isSafeInteger(Number(c.size))||Number(c.size)<=0))return null;
+    return streamId+"-"+crypto.createHash("sha256").update(JSON.stringify(chunks.map(c=>[c.index,c.fileId,Number(c.size)]))).digest("hex").slice(0,24);
+}
+function pruneLiveCache(protectKey=null,required=0){
+    fs.mkdirSync(LIVE_CACHE_DIR,{recursive:true});
+    const now=Date.now(),items=[];
+    for(const name of fs.readdirSync(LIVE_CACHE_DIR)){
+        if(!/^[a-f0-9]{32}-[a-f0-9]{24}\.(source\.bin|ready\.mp4)$/.test(name))continue;
+        const file=path.join(LIVE_CACHE_DIR,name);let stat;try{stat=fs.statSync(file);}catch{continue;}
+        if(!stat.isFile())continue;
+        if(protectKey&&name.startsWith(protectKey+"."))continue;
+        if(liveRecordingWorkers.has(name.slice(0,32)))continue;
+        if(now-stat.mtimeMs>LIVE_CACHE_TTL_MS){cleanup(file);continue;}
+        items.push({file,size:stat.size,mtime:stat.mtimeMs});
+    }
+    let total=items.reduce((n,x)=>n+x.size,0);
+    for(const item of items.sort((a,b)=>a.mtime-b.mtime)){
+        if(total+required<=LIVE_CACHE_LIMIT_BYTES&&(freeDiskBytes()??Infinity)>required+100*1024*1024)break;
+        cleanup(item.file);total-=item.size;
+    }
+}
+function matchingLiveCache(file,bytes){
+    try{return !!file&&fs.statSync(file).isFile()&&fs.statSync(file).size===bytes&&bytes>1024;}catch{return false;}
+}
+function liveFailureNeedsAttention(error,job,stage,retryCount){
+    if(retryCount>=LIVE_RENDER_MAX_RETRIES)return true;
+    const invalidPattern=/invalid data found|moov atom not found|EBML header parsing failed|does not contain a readable video stream/i;
+    const current=recordingErrorMessage(error).match(invalidPattern)?.[0]?.toLowerCase();
+    const prior=String(job.lastProcessingError?.message||"").match(invalidPattern)?.[0]?.toLowerCase();
+    return stage==="converting"&&!!current&&current===prior&&job.lastProcessingError?.stage===stage;
+}
 async function processLiveRecording(streamId) {
     if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return false;
 
@@ -4233,6 +4276,7 @@ async function processLiveRecording(streamId) {
     let currentStage = "preparing";
     let assembledPath = null;
     let convertedPath = null;
+    let cacheSource=null,cacheReady=null,finished=false;
     let lease = null;
     try {
         releaseSlot = await acquireLiveRenderSlot("live-" + streamId);
@@ -4260,7 +4304,9 @@ async function processLiveRecording(streamId) {
         // repairs missing Firebase chunk references when a segment upload reached
         // Drive but the server restarted before its manifest write completed.
         const safeFolderId = String(job.folderId || "").replace(/[^a-zA-Z0-9_-]/g, "");
-        if (safeFolderId) {
+        const knownChunks=Object.entries(job.chunks||{}).map(([index,c])=>({index:Number(index),...c})).sort((a,b)=>a.index-b.index);
+        const haveAll=validExpectedLiveCount(Number(job.chunkCount))&&knownChunks.length===Number(job.chunkCount)&&knownChunks.every((c,i)=>c.index===i&&validFileId(c.fileId));
+        if (safeFolderId&&!haveAll) {
             const q = "'" + safeFolderId + "' in parents and trashed=false and appProperties has { key='thovidLiveStreamId' and value='" + streamId + "' }";
             let pageToken = undefined;
             do {
@@ -4308,16 +4354,22 @@ async function processLiveRecording(streamId) {
             return;
         }
 
-        currentStage="assembling";
+        currentStage="preparing";
         await lease.update({
             status:"rendering",
-            stage:"assembling", error:null, retryAt:0,
+            stage:"preparing", error:null, retryAt:0,
             processingStartedAt:Date.now(), updatedAt:Date.now(),
             inputBytes:chunks.reduce((sum,c)=>sum+(Number(c.size)||0),0),
             retryCount:Number(job.retryCount || 0)
         });
 
         const uploadId = "live-" + streamId;
+        const expectedBytes=chunks.reduce((n,c)=>n+(Number(c.size)||0),0),key=liveCacheKey(streamId,chunks);
+        if(key&&expectedBytes<=LIVE_CACHE_LIMIT_BYTES/2){
+            pruneLiveCache(key,expectedBytes*2);
+            cacheSource=path.join(LIVE_CACHE_DIR,key+".source.bin");
+            cacheReady=path.join(LIVE_CACHE_DIR,key+".ready.mp4");
+        }
         let saved = await findExistingUpload(uploadId);
 
         // If a prior attempt uploaded the MP4 but crashed before updating Firebase,
@@ -4335,8 +4387,25 @@ async function processLiveRecording(streamId) {
         }
 
         if (!saved) {
+            if(cacheReady&&fs.existsSync(cacheReady)){
+                currentStage="verifying-mp4";
+                await lease.update({stage:currentStage,updatedAt:Date.now()});
+                const checked=await probeVideoStreams(cacheReady);
+                if(checked.videoCodec==="h264"&&(!checked.audioCodec||checked.audioCodec==="aac")&&fs.statSync(cacheReady).size>1024){
+                    convertedPath=cacheReady;
+                    console.log("LIVE MP4 CHECKPOINT REUSED:",streamId);
+                }else cleanup(cacheReady);
+            }
+            if(!convertedPath){
             // Fragments are not independent videos. Assemble in order and probe the real bytes,
             // not the client-declared MIME (legacy recordings sometimes say text/plain).
+            if(matchingLiveCache(cacheSource,expectedBytes)){
+                assembledPath=cacheSource;
+                fs.utimesSync(cacheSource,new Date(),new Date());
+                console.log("LIVE ASSEMBLY CHECKPOINT REUSED:",streamId);
+            }else{
+            currentStage="assembling";
+            await lease.update({stage:currentStage,updatedAt:Date.now()});
             assembledPath = path.join(UPLOAD_DIR, "live-" + streamId + "-" + crypto.randomBytes(8).toString("hex") + "-assembled.bin");
             const assemblyStarted=Date.now();
             for (let i=0;i<chunks.length;i++) {
@@ -4349,9 +4418,12 @@ async function processLiveRecording(streamId) {
                 throw new Error("The assembled recording is empty or incomplete.");
             }
 
+            if(key&&fs.statSync(assembledPath).size!==expectedBytes)throw new Error("Assembled recording byte count differs from saved segment manifest; source retained.");
+            if(cacheSource){fs.renameSync(assembledPath,cacheSource);assembledPath=cacheSource;}
+            }
             currentStage="converting";
             const detectedMime=detectLiveContainer(assembledPath);
-            await lease.update({stage:"converting",segmentsAssembled:chunks.length,etaSeconds:null,conversionPercent:0,progressMeasuredAt:null,...(detectedMime?{mimeType:detectedMime}:{}),updatedAt:Date.now()});
+            await lease.update({stage:"converting",segmentsAssembled:chunks.length,cacheWorker:cacheSource?LIVE_RENDER_HOST:null,etaSeconds:null,conversionPercent:0,progressMeasuredAt:null,...(detectedMime?{mimeType:detectedMime}:{}),updatedAt:Date.now()});
             console.log("LIVE RECORDING CONVERTING:",streamId,detectedMime||"auto-probe");
             // FFmpeg remuxes compatible H.264/AAC without re-encoding the video;
             // incompatible codecs are converted to a seekable H.264/AAC MP4.
@@ -4365,17 +4437,20 @@ async function processLiveRecording(streamId) {
                 const patch={processedSeconds:seconds,mediaDurationSeconds:duration||null,conversionPercent:duration>0?Math.min(99,Math.floor(seconds*100/duration)):null,etaSeconds:eta,progressMeasuredAt:now,updatedAt:now};
                 progressWork=progressWork.then(()=>lease.update(patch)).catch(()=>{});
             };
-            try{convertedPath=await convertVideoToMp4(assembledPath,0,null,null,{signal:lease.signal,onProgress});}finally{await progressWork;}
+            const outputTemp=path.join(UPLOAD_DIR,"live-"+streamId+"-"+crypto.randomBytes(8).toString("hex")+".mp4");
+            convertedPath=outputTemp;
+            try{convertedPath=await convertVideoToMp4(assembledPath,0,null,null,{signal:lease.signal,onProgress,outputPath:outputTemp});}finally{await progressWork;}
             await lease.assert();
             if (path.extname(convertedPath).toLowerCase() !== ".mp4" ||
                 !fs.existsSync(convertedPath) || fs.statSync(convertedPath).size < 1024) {
                 throw new Error("The completed MP4 did not pass file verification.");
             }
             const outputStreams = await probeVideoStreams(convertedPath);
-            if (!outputStreams.videoCodec) throw new Error("The completed MP4 does not contain a readable video stream.");
-
+            if (outputStreams.videoCodec!=="h264"||(outputStreams.audioCodec&&outputStreams.audioCodec!=="aac")) throw new Error("The completed MP4 does not contain compatible H.264/AAC streams.");
+            if(cacheReady){fs.renameSync(convertedPath,cacheReady);convertedPath=cacheReady;}
+            }
             currentStage="saving-mp4";
-            await lease.update({stage:"saving-mp4",etaSeconds:null,conversionPercent:100,updatedAt:Date.now()});
+            await lease.update({stage:"saving-mp4",cacheWorker:cacheReady?LIVE_RENDER_HOST:null,etaSeconds:null,conversionPercent:100,updatedAt:Date.now()});
             const created = await d.files.create({
                 requestBody: {
                     name:(String(job.title || "ThoVid Live").replace(/[\\/]/g,"-").slice(0,100) || "ThoVid Live") + ".mp4",
@@ -4427,8 +4502,9 @@ async function processLiveRecording(streamId) {
             completedAt:now,
             updatedAt:now,
             error:null,
-            cleanupPending:true
+            cleanupPending:true,cacheWorker:null
         });
+        finished=true;
 
         // BIN files are deleted only after the MP4 exists in Drive and the
         // corresponding ThoVid video record has been saved successfully.
@@ -4446,16 +4522,19 @@ async function processLiveRecording(streamId) {
         if(lease){
             if(await lease.finishPause().catch(()=>false)){console.log("LIVE RECORDING PAUSED:",streamId);return;}
             const retryCount=Number(lease.job.retryCount||0)+1;
+            const needsAttention=liveFailureNeedsAttention(error,lease.job,currentStage,retryCount);
             await lease.update({
-                status:retryCount>=LIVE_RENDER_MAX_RETRIES?"needs-attention":"retry-wait",
+                status:needsAttention?"needs-attention":"retry-wait",stage:needsAttention?"needs-attention":"retry-wait",
                 retryCount, retryAt:Date.now()+Math.min(900000,30000*Math.pow(2,retryCount-1)),
                 error:recordingErrorMessage(error),lastProcessingError:{message:recordingErrorMessage(error),at:Date.now(),stage:currentStage,worker:LIVE_RENDER_HOST},autoRecoveryVersion:LIVE_AUTO_RECOVERY_VERSION,etaSeconds:null,updatedAt:Date.now()
             }).catch(()=>{});
         }
     } finally {
         if(lease)await lease.release();
-        if (assembledPath) cleanup(assembledPath);
-        if (convertedPath && convertedPath !== assembledPath) cleanup(convertedPath);
+        if (assembledPath&&assembledPath!==cacheSource) cleanup(assembledPath);
+        if (convertedPath && convertedPath!==assembledPath&&convertedPath!==cacheReady) cleanup(convertedPath);
+        if(finished){cleanup(cacheSource);cleanup(cacheReady);}
+        try{pruneLiveCache();}catch(cacheError){console.warn("Live cache cleanup:",cacheError.message);}
         if (releaseSlot) releaseSlot();
         liveRecordingWorkers.delete(streamId);
     }
@@ -5538,6 +5617,7 @@ server.listen(PORT, "0.0.0.0", () => {
         setInterval(()=>void scanLiveRecordingQueue(),45000).unref();
         setTimeout(()=>void scanExpiredLiveWorkers(),3000).unref();
         setInterval(()=>void scanExpiredLiveWorkers(),20000).unref();
+        setInterval(()=>{try{pruneLiveCache();}catch(e){console.warn("Live cache cleanup:",e.message);}},600000).unref();
         setTimeout(()=>void recoverLiveRecordingFolders(),12000).unref();
         setInterval(()=>void recoverLiveRecordingFolders(),LIVE_FOLDER_RECOVERY_MS+10000).unref();
     }
