@@ -170,6 +170,10 @@ app.use((req, res, next) => {
     if (origin && THOVID_ALLOWED_ORIGINS.has(origin)) {
         res.setHeader("Access-Control-Allow-Origin", origin);
         res.setHeader("Access-Control-Allow-Credentials", "true");
+    } else if(origin && req.path==="/live/recording/admin/check") {
+        // Standalone admin HTML (including local file://). This single route
+        // requires an explicit verified Firebase admin bearer token, not cookies.
+        res.setHeader("Access-Control-Allow-Origin","*");
     }
     res.setHeader("Vary", "Origin, Access-Control-Request-Headers");
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
@@ -972,6 +976,7 @@ app.get("/health", (req, res) => {
         receivingUploads,
         maxPendingUploads: MAX_PENDING_UPLOADS,
         liveRecordingQueueVersion: LIVE_QUEUE_VERSION,
+        liveWorkerDraining,liveWorkerInstance:LIVE_WORKER_INSTANCE,
         liveQueueScan: {...liveQueueScanDiagnostic},
         liveRecordingWorkers: [...liveRecordingWorkers],
         liveRendersWaiting: liveRenderWaiters.length,
@@ -3711,8 +3716,8 @@ const liveRecordingChunkUpload = multer({
 const liveRecordingWorkers = new Set();
 // Queue v2 uses a Firebase lease, not an instance-local Set, as the authority.
 // New state names are deliberately not picked up by old workers' startup scan.
-const LIVE_QUEUE_VERSION = 7;
-const LIVE_AUTO_RECOVERY_VERSION = 2;
+const LIVE_QUEUE_VERSION = 8;
+const LIVE_AUTO_RECOVERY_VERSION = 3;
 function normalizedLiveMime(value){
     const mime=String(value||"").trim().toLowerCase().split(";")[0];
     return mime==="video/mp4"||mime==="video/webm"?mime:"";
@@ -3729,6 +3734,9 @@ function detectLiveContainer(file){
 }
 const LIVE_RENDER_LEASE_MS = 180000;
 const LIVE_RENDER_HEARTBEAT_MS = 15000;
+const LIVE_WORKER_INSTANCE=crypto.randomBytes(12).toString('hex');
+const activeRenderLeases=new Map();
+let liveWorkerDraining=false;
 const LIVE_LEGACY_RENDER_GRACE_MS = 6 * 60 * 60 * 1000;
 const LIVE_RENDER_MAX_RETRIES = 8;
 const LIVE_RENDER_HOST = String(process.env.RENDER_EXTERNAL_HOSTNAME || process.env.RENDER_SERVICE_ID || "local");
@@ -3746,8 +3754,8 @@ function recoverExpiredLiveWorker(job,now=Date.now()){
     const count=Number(job.retryCount||0)+(paused?0:1);
     const missingCount=!validExpectedLiveCount(Number(job.chunkCount));
     const needsAttention=count>=LIVE_RENDER_MAX_RETRIES||missingCount;
-    const reason=job.renderLease?.expiresAt?"Worker lease expired: no successful heartbeat before its deadline.":"Recording worker released or lost its lease before finishing.";
-    const event={at:now,worker:String(job.renderWorker||job.renderLease?.worker||"unknown"),stage:String(job.stage||"unknown"),expiredAt:Number(job.renderLease?.expiresAt||0)||null,reason};
+    const reason=job.shutdownNotice?.instance&&job.shutdownNotice.instance===job.renderLease?.instance?job.shutdownNotice.reason:job.renderLease?.expiresAt?"Worker lease expired: no successful heartbeat before its deadline.":"Recording worker released or lost its lease before finishing.";
+    const event={at:now,worker:String(job.renderWorker||job.renderLease?.worker||"unknown"),stage:String(job.stage||"unknown"),expiredAt:Number(job.renderLease?.expiresAt||0)||null,heartbeatAt:Number(job.renderLease?.heartbeatAt||0)||null,instance:job.renderLease?.instance||null,reason};
     return {...job,queueVersion:LIVE_QUEUE_VERSION,autoRecoveryVersion:LIVE_AUTO_RECOVERY_VERSION,
         status:paused?"paused":needsAttention?"needs-attention":"retry-wait",
         stage:paused?"paused":needsAttention?"needs-attention":"retry-wait",
@@ -3757,7 +3765,7 @@ function recoverExpiredLiveWorker(job,now=Date.now()){
 }
 let expiredLiveScanRunning=false;
 async function scanExpiredLiveWorkers(){
-    if(!firebaseAdminReady||expiredLiveScanRunning)return;
+    if(!firebaseAdminReady||expiredLiveScanRunning||liveWorkerDraining)return;
     expiredLiveScanRunning=true;
     let recovered=false;
     try{
@@ -3774,7 +3782,7 @@ async function scanExpiredLiveWorkers(){
     if(recovered)void scanLiveRecordingQueue();
 }
 function liveQueueEligible(job, now = Date.now()) {
-    if (!job || !Number(job.chunkCount || 0) || job.pauseRequested || ["paused","pausing","deleting","delete-failed"].includes(job.status)) return false;
+    if (liveWorkerDraining || !job || !Number(job.chunkCount || 0) || job.pauseRequested || ["paused","pausing","deleting","delete-failed"].includes(job.status)) return false;
     if (Number(job.renderLease?.expiresAt || 0) > now || expiredLiveWorker(job,now)) return false;
     if(job.status==="rendering"&&Number(job.queueVersion||0)>=2&&!job.renderLease)return false;
     if (job.status === "complete") return job.cleanupPending === true || Object.keys(job.chunks || {}).length > 0;
@@ -3789,6 +3797,7 @@ function liveQueueEligible(job, now = Date.now()) {
     return false;
 }
 async function claimLiveRecording(ref) {
+    if(liveWorkerDraining)return null;
     const token = crypto.randomBytes(24).toString("hex");
     const result = await ref.transaction(job => {
         // An initial uncached null can precede the real remote record. A null
@@ -3800,64 +3809,125 @@ async function claimLiveRecording(ref) {
             status:job.status === "complete" ? "complete" : "rendering",
             stage:job.status === "complete" ? "complete" : "preparing",
             ...(job.status==="complete"?{}:{segmentsAssembled:0}),
-            queueVersion:LIVE_QUEUE_VERSION,etaSeconds:null,conversionPercent:0,processedSeconds:0,progressMeasuredAt:null,
-            renderLease:{token,worker:LIVE_RENDER_HOST,heartbeatAt:now,expiresAt:now+LIVE_RENDER_LEASE_MS},
+            queueVersion:LIVE_QUEUE_VERSION,shutdownNotice:null,etaSeconds:null,conversionPercent:0,processedSeconds:0,progressMeasuredAt:null,
+            renderLease:{token,worker:LIVE_RENDER_HOST,instance:LIVE_WORKER_INSTANCE,heartbeatAt:now,expiresAt:now+LIVE_RENDER_LEASE_MS},
             renderWorker:LIVE_RENDER_HOST, updatedAt:now
         };
     }, undefined, false);
     if (!result.committed || result.snapshot.val()?.renderLease?.token !== token) return null;
-    let expiresAt=Number(result.snapshot.val()?.renderLease?.expiresAt || 0), lost=false, ticking=false;
+    let expiresAt=Number(result.snapshot.val()?.renderLease?.expiresAt||0),lost=false,ticking=false,released=false,shutdownReason=null;
+    let mutationTail=Promise.resolve(),lastAck=Date.now(),lastLeaseError=null;
     const leaseRef=ref.child("renderLease"),pauseRef=ref.child("pauseRequested"),controller=new AbortController();
-    const loseLease=()=>{lost=true;if(!controller.signal.aborted)controller.abort(new Error("Recording worker lease lost or expired."));};
-    const pauseListener=snap=>{if(snap.val()===true&&result.snapshot.val()?.status!=="complete")controller.abort(new Error("Recording paused by admin."));};
-    const leaseListener=snap=>{const value=snap.val();if(value?.token!==token||Number(value.expiresAt||0)<=Date.now())loseLease();};
+    // A progress transaction and a heartbeat transaction must not compete with
+    // one another. Each successful progress write also extends the same lease.
+    function serialize(operation){
+        const run=mutationTail.then(operation);
+        mutationTail=run.catch(()=>{});
+        return run;
+    }
+    function acceptLease(value){
+        if(value?.token!==token)return false;
+        const next=Number(value.expiresAt||0);
+        if(next>expiresAt)expiresAt=next;
+        return next>Date.now();
+    }
+    function stop(reason){if(!controller.signal.aborted)controller.abort(new Error(reason));}
+    function loseLease(reason="Recording worker lease lost or expired."){lost=true;lastLeaseError=reason;stop(reason);}
+    const pauseListener=snap=>{if(snap.val()===true&&result.snapshot.val()?.status!=="complete")stop("Recording paused by admin.");};
+    const leaseListener=snap=>{
+        if(released||lost)return;
+        const value=snap.val();
+        // A matching observed renewal is safe to adopt. A cached null or an
+        // out-of-order snapshot is not, on its own, proof of lost ownership.
+        if(value?.token===token)acceptLease(value);
+        else if(value?.token&&value.token!==token)loseLease("Another worker owns this recording.");
+    };
     leaseRef.on("value",leaseListener,()=>{});
-    const localWatch=setInterval(()=>{if(Date.now()>=expiresAt)loseLease();},2000);localWatch.unref?.();
     pauseRef.on("value",pauseListener,()=>{});
-    const heartbeat=setInterval(async()=>{
-        if(lost||ticking)return;
+    const localWatch=setInterval(()=>{if(!released&&!lost&&Date.now()>=expiresAt)loseLease("No confirmed recording heartbeat before lease expiry.");},2000);localWatch.unref?.();
+    const heartbeat=setInterval(()=>{
+        if(lost||released||ticking)return;
         ticking=true;
-        try{
-            const res=await leaseRef.transaction(value=>{
-                if(value===null)return null;
-                if(!value||value.token!==token||Number(value.expiresAt||0)<=Date.now())return;
-                const now=Date.now();return {...value,heartbeatAt:now,expiresAt:now+LIVE_RENDER_LEASE_MS};
-            },undefined,false);
-            if(!res.committed || res.snapshot.val()?.token!==token)loseLease();
-            else expiresAt=Number(res.snapshot.val()?.expiresAt||0);
-        }catch(error){if(Date.now()>=expiresAt)loseLease();console.warn("Live recording heartbeat:",error.message);}
-        finally{ticking=false;}
+        void serialize(async()=>{
+            if(lost||released||Date.now()-lastAck<LIVE_RENDER_HEARTBEAT_MS-1000)return;
+            try{
+                const res=await leaseRef.transaction(value=>{
+                    if(value===null)return null;
+                    const now=Date.now();
+                    if(value.token!==token||Number(value.expiresAt||0)<=now)return;
+                    return {...value,heartbeatAt:now,expiresAt:now+LIVE_RENDER_LEASE_MS};
+                },undefined,false);
+                if(!res.committed||!acceptLease(res.snapshot.val()))loseLease("Firebase rejected the recording heartbeat.");
+                else {lastAck=Date.now();lastLeaseError=null;}
+            }catch(error){lastLeaseError=String(error.message||error);console.warn("LIVE HEARTBEAT ERROR:",ref.key,lastLeaseError);}
+        }).finally(()=>{ticking=false;});
     },LIVE_RENDER_HEARTBEAT_MS);
     heartbeat.unref?.();
-    function checkLocal(){if(lost||Date.now()>=expiresAt)loseLease();if(controller.signal.aborted)throw controller.signal.reason||new Error("Recording stopped.");}
-    return {
-        job:result.snapshot.val(),signal:controller.signal,
-        checkLocal,
+    function checkLocal(){
+        if(Date.now()>=expiresAt)loseLease("Recording worker lease expired before renewal.");
+        if(controller.signal.aborted)throw controller.signal.reason||new Error("Recording stopped.");
+    }
+    const lease={
+        job:result.snapshot.val(),signal:controller.signal,checkLocal,
+        diagnostics(){return {lastAck,expiresAt,lastLeaseError,stopping:controller.signal.aborted,instance:LIVE_WORKER_INSTANCE};},
+        requestShutdown(reason){shutdownReason=reason;stop(reason);void serialize(()=>ref.transaction(job=>{if(job===null)return null;if(job.renderLease?.token!==token||job.status==="complete")return;return {...job,shutdownNotice:{at:Date.now(),instance:LIVE_WORKER_INSTANCE,reason}};},undefined,false)).catch(()=>{});},
         async finishPause(){
-            const tx=await ref.transaction(job=>{if(job===null)return null;if(job.renderLease?.token!==token||job.pauseRequested!==true||job.status==="complete")return;return {...job,status:"paused",stage:"paused",pauseRequested:false,pausedAt:Date.now(),etaSeconds:null,updatedAt:Date.now()};},undefined,false);
+            const tx=await serialize(()=>ref.transaction(job=>{
+                if(job===null)return null;
+                if(job.renderLease?.token!==token||job.pauseRequested!==true||job.status==="complete")return;
+                return {...job,status:"paused",stage:"paused",pauseRequested:false,pausedAt:Date.now(),etaSeconds:null,updatedAt:Date.now()};
+            },undefined,false));
             return tx.committed&&tx.snapshot.val()?.status==="paused";
+        },
+        async finishShutdown(){
+            if(!shutdownReason)return false;
+            const tx=await serialize(()=>ref.transaction(job=>{
+                if(job===null)return null;
+                if(job.renderLease?.token!==token||job.status==="complete"||job.pauseRequested)return;
+                const now=Date.now();
+                return {...job,status:"retry-wait",stage:"retry-wait",renderLease:null,etaSeconds:null,retryAt:now+15000,updatedAt:now,cacheWorker:null,
+                    lastWorkerRecovery:{at:now,worker:LIVE_RENDER_HOST,instance:LIVE_WORKER_INSTANCE,stage:job.stage||"unknown",reason:shutdownReason,heartbeatAt:job.renderLease.heartbeatAt||null},
+                    error:shutdownReason};
+            },undefined,false));
+            return tx.committed&&tx.snapshot.val()?.status==="retry-wait";
         },
         async assert(){
             checkLocal();
             const value=(await leaseRef.get()).val();
-            if(!value||value.token!==token||Number(value.expiresAt||0)<=Date.now()){loseLease();throw new Error("Recording worker lease lost.");}
+            if(!acceptLease(value)){loseLease("Recording worker lease lost.");throw new Error("Recording worker lease lost.");}
+            checkLocal();
         },
         async update(patch){
-            checkLocal();
-            const res=await ref.transaction(job=>{
-                if(job===null)return null;
-                if(!job||job.renderLease?.token!==token||Number(job.renderLease.expiresAt||0)<=Date.now())return;
-                if(job.status==="complete"&&patch.status!=="complete")return;
-                if(job.pauseRequested)return;
-                return {...job,...patch};
-            },undefined,false);
-            if(!res.committed || res.snapshot.val()?.renderLease?.token!==token){loseLease();throw new Error("Recording worker lease lost or recording already completed.");}
+            return serialize(async()=>{
+                checkLocal();
+                const res=await ref.transaction(job=>{
+                    if(job===null)return null;
+                    const now=Date.now();
+                    if(job.renderLease?.token!==token||Number(job.renderLease.expiresAt||0)<=now)return;
+                    if(job.status==="complete"&&patch.status!=="complete")return;
+                    if(job.pauseRequested)return;
+                    return {...job,...patch,renderLease:{...job.renderLease,heartbeatAt:now,expiresAt:now+LIVE_RENDER_LEASE_MS}};
+                },undefined,false);
+                if(!res.committed||!acceptLease(res.snapshot.val()?.renderLease)){
+                    if(res.snapshot.val()?.pauseRequested===true)stop("Recording paused by admin.");
+                    else loseLease("Firebase rejected the recording progress update or ownership changed.");
+                    checkLocal();throw new Error("Recording progress update rejected.");
+                }
+                lastAck=Date.now();lastLeaseError=null;
+            });
         },
         async release(){
-            clearInterval(heartbeat);clearInterval(localWatch);pauseRef.off("value",pauseListener);leaseRef.off("value",leaseListener);
-            await leaseRef.transaction(value=>value===null||value?.token===token?null:undefined,undefined,false).catch(()=>{});
+            released=true;
+            clearInterval(heartbeat);clearInterval(localWatch);
+            pauseRef.off("value",pauseListener);leaseRef.off("value",leaseListener);
+            activeRenderLeases.delete(ref.key);
+            // Preserve an expired token for the independent recovery scanner; do not turn it into an unexplained missing lease.
+            if(!lost)await serialize(()=>leaseRef.transaction(value=>value===null||value?.token===token?null:undefined,undefined,false)).catch(()=>{});
         }
     };
+    activeRenderLeases.set(ref.key,lease);
+    if(liveWorkerDraining)lease.requestShutdown("Server shutdown interrupted conversion.");
+    return lease;
 }
 // Recover ended recordings whose browser did not finish the finalize request.
 // A declared expected segment count is mandatory: a contiguous prefix alone
@@ -3918,7 +3988,7 @@ async function legacyRecordingFleetIsSafe(){
 }
 let liveFolderRecoveryRunning=false;
 async function recoverLiveRecordingFolders(){
-    if(!firebaseAdminReady||liveFolderRecoveryRunning)return;
+    if(!firebaseAdminReady||liveFolderRecoveryRunning||liveWorkerDraining)return;
     liveFolderRecoveryRunning=true;
     const db=firebaseAdmin.database(),scanRef=db.ref("liveRecordingRecoveryControl"),token=crypto.randomBytes(12).toString("hex");
     let owned=false;
@@ -4033,7 +4103,7 @@ async function recoverKnownEndedLiveRecordings(db,jobs){
 let liveQueueScanRunning=false;
 const liveQueueScanDiagnostic={lastScanAt:0,eligibleCount:0,recordingCount:0,result:"not-started"};
 async function scanLiveRecordingQueue(){
-    if(!firebaseAdminReady||liveQueueScanRunning||liveRecordingWorkers.size)return;
+    if(!firebaseAdminReady||liveQueueScanRunning||liveRecordingWorkers.size||liveWorkerDraining)return;
     liveQueueScanRunning=true;
     try{
         const db=firebaseAdmin.database();
@@ -4131,7 +4201,7 @@ async function deleteLiveRecordingFromAdmin(streamId,cmdId,assertCommand){
     }
 }
 async function scanLiveAdminCommands(){
-    if(!firebaseAdminReady||liveAdminCommandsRunning)return;
+    if(!firebaseAdminReady||liveAdminCommandsRunning||liveWorkerDraining)return;
     liveAdminCommandsRunning=true;
     try{
         const db=firebaseAdmin.database(),queue=db.ref("liveRecordingAdminCommands");
@@ -4269,7 +4339,7 @@ function liveFailureNeedsAttention(error,job,stage,retryCount){
     return stage==="converting"&&!!current&&current===prior&&job.lastProcessingError?.stage===stage;
 }
 async function processLiveRecording(streamId) {
-    if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return false;
+    if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady||liveWorkerDraining) return false;
 
     liveRecordingWorkers.add(streamId);
     let releaseSlot = null;
@@ -4521,6 +4591,7 @@ async function processLiveRecording(streamId) {
         // Never overwrite a job owned by a replacement worker or discard source chunks.
         if(lease){
             if(await lease.finishPause().catch(()=>false)){console.log("LIVE RECORDING PAUSED:",streamId);return;}
+            if(await lease.finishShutdown().catch(()=>false)){console.log("LIVE RECORDING REQUEUED AFTER SHUTDOWN:",streamId);return;}
             const retryCount=Number(lease.job.retryCount||0)+1;
             const needsAttention=liveFailureNeedsAttention(error,lease.job,currentStage,retryCount);
             await lease.update({
@@ -4746,6 +4817,24 @@ app.post("/live/recording/retry/:streamId",async(req,res)=>{
         void scanLiveRecordingQueue();
         res.status(202).json({success:true,status:job.status,queueVersion:LIVE_QUEUE_VERSION,chunkExpected:Number(job.chunkCount)});
     }catch(error){res.status(error.message==="Sign in is required."?401:500).json({success:false,error:error.message||"Retry request failed."});}
+});
+// An authenticated admin monitor can request normal recovery scans and report
+// which process actually owns a conversion. Never extend a lease from HTTP.
+let lastAdminRecordingCheck=0;
+app.post("/live/recording/admin/check",async(req,res)=>{
+    res.set("Cache-Control","no-store");
+    try{
+        const user=await getBearerUser(req);
+        if(user.email!==LIVE_ADMIN_EMAIL&&(await firebaseAdmin.database().ref("admins").child(user.uid).get()).val()!==true)return res.status(403).json({success:false,error:"Administrator access required."});
+        const id=String(req.body?.streamId||"");
+        if(!validLiveId(id))return res.status(400).json({success:false,error:"Invalid recording ID."});
+        if(!liveWorkerDraining&&Date.now()-lastAdminRecordingCheck>=10000){
+            lastAdminRecordingCheck=Date.now();
+            void scanLiveAdminCommands();void scanExpiredLiveWorkers();void scanLiveRecordingQueue();
+        }
+        const active=activeRenderLeases.get(id);
+        res.json({success:true,version:LIVE_QUEUE_VERSION,worker:LIVE_RENDER_HOST,instance:LIVE_WORKER_INSTANCE,draining:liveWorkerDraining,active:!!active,diagnostics:active?.diagnostics()||null,checkedAt:Date.now(),memoryBytes:process.memoryUsage().rss});
+    }catch(error){res.status(401).json({success:false,error:"Could not verify admin access."});}
 });
 app.get("/live/recording/capabilities", (req,res)=>res.set("Cache-Control","no-store").json({success:true,queueVersion:LIVE_QUEUE_VERSION,folderRecovery:true,retryRecording:true}));
 app.get("/live/recording/jobs", async(req,res)=>{
@@ -5609,6 +5698,22 @@ server.on("close", () => {
     console.error("HTTP SERVER CLOSED unexpectedly.");
 });
 
+// Render sends SIGTERM during a regular deploy/shutdown. Finish interrupting
+// the current worker before releasing its lease. Hard kills still recover via
+// the ordinary lease deadline, never by pretending the worker is alive.
+function beginLiveWorkerShutdown(signal){
+    if(liveWorkerDraining)return;
+    liveWorkerDraining=true;
+    console.warn("LIVE WORKER DRAINING:",signal,LIVE_RENDER_HOST);
+    const reason="Server received "+signal+" during recording processing (deploy or shutdown).";
+    for(const worker of activeRenderLeases.values())worker.requestShutdown(reason);
+    const deadline=Date.now()+15000;
+    const timer=setInterval(()=>{
+        if(!liveRecordingWorkers.size||Date.now()>=deadline){clearInterval(timer);process.exit(0);}
+    },250);
+}
+process.once("SIGTERM",()=>beginLiveWorkerShutdown("SIGTERM"));
+process.once("SIGINT",()=>beginLiveWorkerShutdown("SIGINT"));
 server.listen(PORT, "0.0.0.0", () => {
     if (firebaseAdminReady) {
         setTimeout(()=>void scanLiveAdminCommands(),4000).unref();
