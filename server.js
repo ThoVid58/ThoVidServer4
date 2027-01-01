@@ -960,6 +960,7 @@ app.get("/health", (req, res) => {
         pendingUploads: countPendingUploads(),
         receivingUploads,
         maxPendingUploads: MAX_PENDING_UPLOADS,
+        liveRecordingQueueVersion: 2,
         liveRecordingWorkers: [...liveRecordingWorkers],
         liveRendersWaiting: liveRenderWaiters.length,
         activeLiveRenders,
@@ -3696,6 +3697,93 @@ const liveRecordingChunkUpload = multer({
     limits: { fileSize: 12 * 1024 * 1024, files: 1, fields: 4, parts: 5 }
 });
 const liveRecordingWorkers = new Set();
+// Queue v2 uses a Firebase lease, not an instance-local Set, as the authority.
+// New state names are deliberately not picked up by old workers' startup scan.
+const LIVE_QUEUE_VERSION = 2;
+const LIVE_RENDER_LEASE_MS = 180000;
+const LIVE_RENDER_HEARTBEAT_MS = 30000;
+const LIVE_LEGACY_RENDER_GRACE_MS = 6 * 60 * 60 * 1000;
+const LIVE_RENDER_MAX_RETRIES = 8;
+const LIVE_RENDER_HOST = String(process.env.RENDER_EXTERNAL_HOSTNAME || process.env.RENDER_SERVICE_ID || "local");
+function liveQueueEligible(job, now = Date.now()) {
+    if (!job || !Number(job.chunkCount || 0)) return false;
+    if (Number(job.renderLease?.expiresAt || 0) > now) return false;
+    if (job.status === "complete") return job.cleanupPending === true || Object.keys(job.chunks || {}).length > 0;
+    if (job.status === "needs-attention" || Number(job.retryCount || 0) >= LIVE_RENDER_MAX_RETRIES) return false;
+    if (["queued","rendering","retry-wait","waiting-for-chunks"].includes(job.status)) return Number(job.retryAt || 0) <= now;
+    // A legacy worker cannot heartbeat. Do not steal its current job merely
+    // because a new instance starts. Old orphaned jobs can be retried later.
+    if (["finalizing","processing","failed"].includes(job.status)) {
+        return now - Number(job.updatedAt || job.processingStartedAt || job.endedAt || 0) >= LIVE_LEGACY_RENDER_GRACE_MS;
+    }
+    return false;
+}
+async function claimLiveRecording(ref) {
+    const token = crypto.randomBytes(24).toString("hex");
+    const result = await ref.transaction(job => {
+        const now = Date.now();
+        if (!liveQueueEligible(job, now)) return;
+        return { ...job,
+            status:job.status === "complete" ? "complete" : "rendering",
+            queueVersion:LIVE_QUEUE_VERSION,
+            renderLease:{token,worker:LIVE_RENDER_HOST,expiresAt:now+LIVE_RENDER_LEASE_MS},
+            renderWorker:LIVE_RENDER_HOST, updatedAt:now
+        };
+    }, undefined, false);
+    if (!result.committed) return null;
+    let expiresAt=Number(result.snapshot.val()?.renderLease?.expiresAt || 0), lost=false, ticking=false;
+    const leaseRef=ref.child("renderLease");
+    const heartbeat=setInterval(async()=>{
+        if(lost||ticking)return;
+        ticking=true;
+        try{
+            const res=await leaseRef.transaction(value=>{
+                if(!value||value.token!==token||Number(value.expiresAt||0)<=Date.now())return;
+                return {...value,expiresAt:Date.now()+LIVE_RENDER_LEASE_MS};
+            },undefined,false);
+            if(!res.committed)lost=true;
+            else expiresAt=Number(res.snapshot.val()?.expiresAt||0);
+        }catch(error){if(Date.now()>=expiresAt)lost=true;console.warn("Live recording heartbeat:",error.message);}
+        finally{ticking=false;}
+    },LIVE_RENDER_HEARTBEAT_MS);
+    heartbeat.unref?.();
+    function checkLocal(){if(lost||Date.now()>=expiresAt)throw new Error("Recording worker lease expired.");}
+    return {
+        job:result.snapshot.val(),
+        checkLocal,
+        async assert(){
+            checkLocal();
+            const value=(await leaseRef.get()).val();
+            if(!value||value.token!==token||Number(value.expiresAt||0)<=Date.now()){lost=true;throw new Error("Recording worker lease lost.");}
+        },
+        async update(patch){
+            checkLocal();
+            const res=await ref.transaction(job=>{
+                if(!job||job.renderLease?.token!==token||Number(job.renderLease.expiresAt||0)<=Date.now())return;
+                if(job.status==="complete"&&patch.status!=="complete")return;
+                return {...job,...patch};
+            },undefined,false);
+            if(!res.committed){lost=true;throw new Error("Recording worker lease lost or recording already completed.");}
+        },
+        async release(){
+            clearInterval(heartbeat);
+            await leaseRef.transaction(value=>value?.token===token?null:undefined,undefined,false).catch(()=>{});
+        }
+    };
+}
+let liveQueueScanRunning=false;
+async function scanLiveRecordingQueue(){
+    if(!firebaseAdminReady||liveQueueScanRunning||liveRecordingWorkers.size)return;
+    liveQueueScanRunning=true;
+    try{
+        const jobs=(await firebaseAdmin.database().ref("liveRecordings").get()).val()||{};
+        const eligible=Object.entries(jobs).filter(([id,job])=>validLiveId(id)&&liveQueueEligible(job));
+        eligible.sort((a,b)=>Number(a[1].status==="complete")-Number(b[1].status==="complete") ||
+            Number(a[1].queuedAt||a[1].endedAt||0)-Number(b[1].queuedAt||b[1].endedAt||0));
+        if(eligible.length)void processLiveRecording(eligible[0][0]);
+    }catch(error){console.warn("Live recording recovery scan failed:",error.message);}
+    finally{liveQueueScanRunning=false;}
+}
 function liveRecordingRef(streamId) {
     return firebaseAdmin.database().ref("liveRecordings").child(streamId);
 }
@@ -3757,18 +3845,18 @@ async function processLiveRecording(streamId) {
     let releaseSlot = null;
     let assembledPath = null;
     let convertedPath = null;
+    let lease = null;
     try {
-        // Wait in the same FIFO pool as uploads instead of polling every 15 s.
         releaseSlot = await acquireLiveRenderSlot("live-" + streamId);
         const ref = liveRecordingRef(streamId);
-        const snap = await ref.get();
-        const job = snap.val();
-        if (!job) return;
+        lease = await claimLiveRecording(ref);
+        if (!lease) return;
+        const job = lease.job;
 
         // A completed MP4 is never rendered again. Only retry leftover chunk cleanup.
         if (job.status === "complete") {
             if (job.cleanupPending === true || Object.keys(job.chunks || {}).length) {
-                try { await cleanupLiveRecordingChunks(streamId, job); }
+                try { await lease.assert(); await cleanupLiveRecordingChunks(streamId, job); }
                 catch (cleanupError) {
                     console.warn("LIVE RECORDING BIN CLEANUP WILL RETRY:", streamId, cleanupError.message);
                 }
@@ -3786,6 +3874,7 @@ async function processLiveRecording(streamId) {
             const q = "'" + safeFolderId + "' in parents and trashed=false and appProperties has { key='thovidLiveStreamId' and value='" + streamId + "' }";
             let pageToken = undefined;
             do {
+                lease.checkLocal();
                 const page = await d.files.list({
                     q,
                     spaces:"drive",
@@ -3799,6 +3888,7 @@ async function processLiveRecording(streamId) {
                     const index = Number(match[1]);
                     if (!Number.isSafeInteger(index)) continue;
                     if (!job.chunks?.[String(index)]?.fileId) {
+                        lease.checkLocal();
                         await ref.child("chunks").child(String(index)).set({
                             fileId:file.id,
                             size:Number(file.size) || 0,
@@ -3820,19 +3910,18 @@ async function processLiveRecording(streamId) {
             .sort((a,b) => a.index-b.index);
         const expected = Number(refreshedJob.chunkCount || 0);
         if (!expected || chunks.length !== expected || chunks.some((item,index) => item.index !== index)) {
-            await ref.update({
+            await lease.update({
                 status:"waiting-for-chunks",
                 error:"Waiting for all recording segments to reach Google Drive.",
-                updatedAt:Date.now()
+                retryAt:Date.now()+60000, updatedAt:Date.now()
             });
             return;
         }
 
-        await ref.update({
-            status:"processing",
-            error:null,
-            processingStartedAt:Date.now(),
-            updatedAt:Date.now(),
+        await lease.update({
+            status:"rendering",
+            stage:"assembling", error:null, retryAt:0,
+            processingStartedAt:Date.now(), updatedAt:Date.now(),
             retryCount:Number(job.retryCount || 0)
         });
 
@@ -3855,6 +3944,7 @@ async function processLiveRecording(streamId) {
             const ext = /mp4/i.test(job.mimeType || "") ? "mp4" : "webm";
             assembledPath = path.join(UPLOAD_DIR, "live-" + streamId + "-assembled." + ext);
             for (let i=0;i<chunks.length;i++) {
+                lease.checkLocal();
                 const media = await d.files.get({ fileId:chunks[i].fileId, alt:"media" }, { responseType:"stream" });
                 await pipelineAsync(media.data, fs.createWriteStream(assembledPath, { flags:i===0 ? "w" : "a" }));
             }
@@ -3862,7 +3952,9 @@ async function processLiveRecording(streamId) {
                 throw new Error("The assembled recording is empty or incomplete.");
             }
 
+            await lease.update({stage:"converting",updatedAt:Date.now()});
             convertedPath = await convertVideoToMp4(assembledPath, 0);
+            await lease.assert();
             if (path.extname(convertedPath).toLowerCase() !== ".mp4" ||
                 !fs.existsSync(convertedPath) || fs.statSync(convertedPath).size < 1024) {
                 throw new Error("The completed MP4 did not pass file verification.");
@@ -3870,6 +3962,7 @@ async function processLiveRecording(streamId) {
             const outputStreams = await probeVideoStreams(convertedPath);
             if (!outputStreams.videoCodec) throw new Error("The completed MP4 does not contain a readable video stream.");
 
+            await lease.update({stage:"saving-mp4",updatedAt:Date.now()});
             const created = await d.files.create({
                 requestBody: {
                     name:(String(job.title || "ThoVid Live").replace(/[\\/]/g,"-").slice(0,100) || "ThoVid Live") + ".mp4",
@@ -3884,6 +3977,7 @@ async function processLiveRecording(streamId) {
         }
 
         if (!saved?.id) throw new Error("Google Drive did not confirm the final MP4.");
+        await lease.assert();
         await makePublic(saved.id);
 
         const streamBase=String(job.serverBase || process.env.RENDER_EXTERNAL_URL || (process.env.RENDER_EXTERNAL_HOSTNAME ? "https://"+process.env.RENDER_EXTERNAL_HOSTNAME : "https://thovid-server.onrender.com")).replace(/\/+$/,"");
@@ -3909,9 +4003,10 @@ async function processLiveRecording(streamId) {
         if (!job.videoId) throw new Error("The recording manifest is missing its video record ID.");
 
         // Publish the video record before marking the job complete or deleting any chunks.
-        await firebaseAdmin.database().ref("videos").child(job.videoId).set(video);
-        await ref.update({
-            status:"complete",
+        await lease.assert();
+        await firebaseAdmin.database().ref("videos").child(job.videoId).transaction(existing=>existing||video,undefined,false);
+        await lease.update({
+            status:"complete", stage:"complete",
             fileId:saved.id,
             fileName:saved.name || "ThoVid Live.mp4",
             fileSize:Number(saved.size) || 0,
@@ -3925,6 +4020,7 @@ async function processLiveRecording(streamId) {
         // BIN files are deleted only after the MP4 exists in Drive and the
         // corresponding ThoVid video record has been saved successfully.
         try {
+            await lease.assert();
             await cleanupLiveRecordingChunks(streamId, { ...job, chunks:job.chunks || {} });
         } catch (cleanupError) {
             console.warn("LIVE RECORDING BIN CLEANUP WILL RETRY:", streamId, cleanupError.message);
@@ -3933,14 +4029,17 @@ async function processLiveRecording(streamId) {
         console.log("LIVE RECORDING COMPLETE:", {streamId, fileId:saved.id, chunks:chunks.length});
     } catch (error) {
         console.error("LIVE RECORDING PROCESSING ERROR:", streamId, error.stack || error);
-        // Keep every source chunk. A later status check or server restart retries it.
-        await liveRecordingRef(streamId).update({
-            status:"failed",
-            retryCount:firebaseAdmin.database.ServerValue.increment(1),
-            error:String(error.message || error).slice(0,500),
-            updatedAt:Date.now()
-        }).catch(()=>{});
+        // Never overwrite a job owned by a replacement worker or discard source chunks.
+        if(lease){
+            const retryCount=Number(lease.job.retryCount||0)+1;
+            await lease.update({
+                status:retryCount>=LIVE_RENDER_MAX_RETRIES?"needs-attention":"retry-wait",
+                retryCount, retryAt:Date.now()+Math.min(900000,30000*Math.pow(2,retryCount-1)),
+                error:String(error.message||error).slice(0,500), updatedAt:Date.now()
+            }).catch(()=>{});
+        }
     } finally {
+        if(lease)await lease.release();
         if (assembledPath) cleanup(assembledPath);
         if (convertedPath && convertedPath !== assembledPath) cleanup(convertedPath);
         if (releaseSlot) releaseSlot();
@@ -4044,7 +4143,6 @@ app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), asyn
         if (now - context.lastStatusWriteAt > 30000) {
             context.lastStatusWriteAt = now;
             await ref.update({
-                status:"recording",
                 mimeType:context.manifest.mimeType || req.file.mimetype || "video/webm",
                 lastChunkAt:now, updatedAt:now
             });
@@ -4075,21 +4173,41 @@ app.post("/live/recording/finalize/:streamId", async (req,res) => {
         if (!Number.isSafeInteger(chunkCount) || chunkCount < 1 || chunkCount > 200000) {
             return res.status(400).json({success:false,error:"Invalid recording segment count."});
         }
-        await ref.update({
-            status:"finalizing", chunkCount, endedAt:Date.now(),
-            thumbnail:String(req.body?.thumbnail || "").slice(0,250000),
-            sourceMode:String(req.body?.sourceMode || "").slice(0,40),
-            updatedAt:Date.now(), error:null
-        });
+        // Idempotent acceptance: a repeated finalize never resets an active or completed job.
+        const accepted=await ref.transaction(job=>{
+            if(!job||job.ownerId!==live.ownerId)return;
+            if(Number(job.chunkCount||0)>0&&job.status!=="recording")return;
+            const now=Date.now();
+            return {...job,status:"queued",queueVersion:LIVE_QUEUE_VERSION,chunkCount,
+                queuedAt:now,endedAt:now,retryAt:0,
+                thumbnail:String(req.body?.thumbnail||"").slice(0,250000),
+                sourceMode:String(req.body?.sourceMode||"").slice(0,40),
+                updatedAt:now,error:null};
+        },undefined,false);
+        const current=accepted.snapshot.val();
+        if(!current||Number(current.chunkCount||0)!==chunkCount)return res.status(409).json({success:false,error:"Recording segment count does not match the saved queue."});
         liveChunkContext.delete(streamId);
-        void processLiveRecording(streamId);
-        res.status(202).json({success:true,status:"finalizing"});
+        void scanLiveRecordingQueue();
+        res.status(202).json({success:true,status:current.status,queueVersion:current.queueVersion||1,chunkExpected:chunkCount});
     } catch (error) {
         res.status(error.message === "Sign in is required." ? 401 : 500)
             .json({success:false,error:error.message || "Could not finalize the recording."});
     }
 });
 
+app.get("/live/recording/capabilities", (req,res)=>res.set("Cache-Control","no-store").json({success:true,queueVersion:LIVE_QUEUE_VERSION}));
+app.get("/live/recording/jobs", async(req,res)=>{
+    try{
+        const user=await getBearerUser(req);
+        const snap=await firebaseAdmin.database().ref("liveRecordings").orderByChild("ownerId").equalTo(user.uid).get();
+        const jobs=Object.entries(snap.val()||{}).filter(([id,job])=>validLiveId(id)&&Number(job?.chunkCount||0)>0)
+            .sort((a,b)=>Number(b[1].endedAt||b[1].updatedAt||0)-Number(a[1].endedAt||a[1].updatedAt||0)).slice(0,20)
+            .map(([streamId,job])=>({streamId,status:job.status,queueVersion:job.queueVersion||1,chunkExpected:job.chunkCount,
+                chunkCount:Object.keys(job.chunks||{}).length,stage:job.stage||null,worker:job.renderWorker||null,
+                title:job.title||"Live stream",videoId:job.videoId||null,error:job.error||null,endedAt:job.endedAt||0}));
+        res.set("Cache-Control","no-store").json({success:true,jobs});
+    }catch(error){res.status(error.message==="Sign in is required."?401:500).json({success:false,error:error.message||"Could not read your recording queue."});}
+});
 app.get("/live/recording/status/:streamId", async (req,res) => {
     try {
         const user = await getBearerUser(req);
@@ -4101,11 +4219,11 @@ app.get("/live/recording/status/:streamId", async (req,res) => {
         if (job.ownerId !== user.uid && user.email !== "thomaxthan4@gmail.com") {
             return res.status(403).json({success:false,error:"Not allowed."});
         }
-        // Returning to the recording status page retries a previously interrupted
-        // render. A completed MP4 only triggers any pending BIN cleanup.
-        if (job.status === "complete" || (job.status === "failed" && Number(job.retryCount || 0) < 8)) void processLiveRecording(streamId);
+        // Status reads never start duplicate workers. The persistent scan handles retries.
+        if(liveQueueEligible(job))void scanLiveRecordingQueue();
         res.set("Cache-Control","no-store").json({
-            success:true,status:job.status,
+            success:true,status:job.status,queueVersion:job.queueVersion||1,stage:job.stage||null,
+            worker:job.renderWorker||null,queuedAt:job.queuedAt||null,retryAt:job.retryAt||null,
             chunkCount:Object.keys(job.chunks || {}).length,
             chunkExpected:Number(job.chunkCount || 0),
             fileId:job.fileId || null,fileName:job.fileName || null,
@@ -4940,26 +5058,8 @@ server.on("close", () => {
 
 server.listen(PORT, "0.0.0.0", () => {
     if (firebaseAdminReady) {
-        setTimeout(async () => {
-            try {
-                const snap = await firebaseAdmin.database().ref("liveRecordings").get();
-                const jobs = snap.val() || {};
-                for (const [id, job] of Object.entries(jobs)) {
-                    if (!job) continue;
-                    const hasChunks = Object.keys(job.chunks || {}).length > 0;
-                    // Give up on recordings that already failed 5 times so old broken ones
-                    // are not re-downloaded and re-encoded after every restart.
-                    const readyToRetry = Number(job.chunkCount || 0) > 0 && hasChunks &&
-                        Number(job.retryCount || 0) < 5 &&
-                        ["finalizing","processing","failed"].includes(job.status);
-                    const needsBinCleanup = job.status === "complete" &&
-                        (job.cleanupPending === true || hasChunks);
-                    if (readyToRetry || needsBinCleanup) void processLiveRecording(id);
-                }
-            } catch (error) {
-                console.warn("Live recording recovery scan failed:", error.message);
-            }
-        }, 5000);
+        setTimeout(()=>void scanLiveRecordingQueue(),5000).unref();
+        setInterval(()=>void scanLiveRecordingQueue(),45000).unref();
     }
     const address = server.address();
     console.log("ThoVid server started and accepting connections.");
