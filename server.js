@@ -3716,7 +3716,7 @@ const liveRecordingChunkUpload = multer({
 const liveRecordingWorkers = new Set();
 // Queue v2 uses a Firebase lease, not an instance-local Set, as the authority.
 // New state names are deliberately not picked up by old workers' startup scan.
-const LIVE_QUEUE_VERSION = 8;
+const LIVE_QUEUE_VERSION = 9;
 const LIVE_AUTO_RECOVERY_VERSION = 3;
 function normalizedLiveMime(value){
     const mime=String(value||"").trim().toLowerCase().split(";")[0];
@@ -3779,22 +3779,43 @@ async function scanExpiredLiveWorkers(){
         }
     }catch(error){console.warn("Expired recording worker scan:",error.message);}
     finally{expiredLiveScanRunning=false;}
-    if(recovered)void scanLiveRecordingQueue();
+    if(recovered)scheduleLiveQueueScan(15000);
 }
-function liveQueueEligible(job, now = Date.now()) {
-    if (liveWorkerDraining || !job || !Number(job.chunkCount || 0) || job.pauseRequested || ["paused","pausing","deleting","delete-failed"].includes(job.status)) return false;
-    if (Number(job.renderLease?.expiresAt || 0) > now || expiredLiveWorker(job,now)) return false;
-    if(job.status==="rendering"&&Number(job.queueVersion||0)>=2&&!job.renderLease)return false;
-    if (job.status === "complete") return job.cleanupPending === true || Object.keys(job.chunks || {}).length > 0;
-    if (job.status === "needs-attention" || Number(job.retryCount || 0) >= LIVE_RENDER_MAX_RETRIES) return false;
-    if(job.status==="retry-wait"&&job.cacheWorker&&job.cacheWorker!==LIVE_RENDER_HOST&&Number(job.retryAt||0)+45000>now)return false;
-    if (["queued","rendering","retry-wait","waiting-for-chunks"].includes(job.status)) return Number(job.retryAt || 0) <= now;
-    // A legacy worker cannot heartbeat. Do not steal its current job merely
-    // because a new instance starts. Old orphaned jobs can be retried later.
-    if (["finalizing","processing","failed"].includes(job.status)) {
-        return now - Number(job.updatedAt || job.processingStartedAt || job.endedAt || 0) >= LIVE_LEGACY_RENDER_GRACE_MS;
+// Keep diagnostics and eligibility identical so a skipped claim never looks
+// like a conversion failure. A cache preference is finite, not an exclusive server.
+function liveQueueBlock(job,now=Date.now()){
+    if(liveWorkerDraining)return {reason:"Server draining"};
+    if(!job)return {reason:"Recording not found"};
+    if(job.pauseRequested||["paused","pausing","deleting","delete-failed"].includes(job.status))return {reason:"Paused or deleting"};
+    if(!validExpectedLiveCount(Number(job.chunkCount)))return {reason:"Missing final segment count"};
+    const expiration=Number(job.renderLease?.expiresAt||0);
+    if(expiration>now)return {reason:"Already claimed by a worker",worker:job.renderLease?.worker||job.renderWorker||null,until:expiration};
+    if(expiredLiveWorker(job,now))return {reason:"Awaiting expired-worker recovery"};
+    if(job.status==="rendering"&&Number(job.queueVersion||0)>=2&&!job.renderLease)return {reason:"Awaiting missing-lease recovery"};
+    if(job.status==="complete")return job.cleanupPending===true||Object.keys(job.chunks||{}).length?null:{reason:"Already finished"};
+    if(job.status==="needs-attention"||Number(job.retryCount||0)>=LIVE_RENDER_MAX_RETRIES)return {reason:"Retry limit reached; admin attention required"};
+    if(["queued","rendering","retry-wait","waiting-for-chunks"].includes(job.status)){
+        const retry=Number(job.retryAt||0),prefer=job.status==="retry-wait"&&job.cacheWorker&&job.cacheWorker!==LIVE_RENDER_HOST;
+        if(retry>now)return {reason:"Retry cooldown",until:retry};
+        if(prefer&&retry+45000>now)return {reason:"Giving previous worker a chance to reuse its local checkpoint",worker:job.cacheWorker,until:retry+45000};
+        return null;
     }
-    return false;
+    if(["finalizing","processing","failed"].includes(job.status)){
+        const until=Number(job.updatedAt||job.processingStartedAt||job.endedAt||0)+LIVE_LEGACY_RENDER_GRACE_MS;
+        return now>=until?null:{reason:"Legacy worker grace period",until};
+    }
+    return {reason:"Recording is not queued: "+String(job.status||"unknown")};
+}
+function liveQueueEligible(job,now=Date.now()){return !liveQueueBlock(job,now);}
+let liveQueueWakeTimer=null,liveQueueWakeAt=0;
+function scheduleLiveQueueScan(delay){
+    if(liveWorkerDraining)return;
+    const wait=Math.max(1000,Math.min(45000,Number(delay)||1000)),at=Date.now()+wait;
+    if(liveQueueWakeTimer&&liveQueueWakeAt<=at)return;
+    if(liveQueueWakeTimer)clearTimeout(liveQueueWakeTimer);
+    liveQueueWakeAt=at;
+    liveQueueWakeTimer=setTimeout(()=>{liveQueueWakeTimer=null;liveQueueWakeAt=0;void scanLiveRecordingQueue();},wait);
+    liveQueueWakeTimer.unref?.();
 }
 async function claimLiveRecording(ref) {
     if(liveWorkerDraining)return null;
@@ -3804,7 +3825,7 @@ async function claimLiveRecording(ref) {
         // compare-and-set forces Firebase to retry on a non-null remote value.
         if (job === null) return null;
         const now = Date.now();
-        if (!liveQueueEligible(job, now)) return;
+        if (!liveQueueEligible(job, now)) return job;
         return { ...job,
             status:job.status === "complete" ? "complete" : "rendering",
             stage:job.status === "complete" ? "complete" : "preparing",
@@ -3814,7 +3835,14 @@ async function claimLiveRecording(ref) {
             renderWorker:LIVE_RENDER_HOST, updatedAt:now
         };
     }, undefined, false);
-    if (!result.committed || result.snapshot.val()?.renderLease?.token !== token) return null;
+    if (!result.committed || result.snapshot.val()?.renderLease?.token !== token) {
+        const actual=result.snapshot.val(),block=liveQueueBlock(actual)||{reason:"Claim changed during transaction; will recheck"};
+        console.log("LIVE RECORDING CLAIM SKIPPED:",ref.key,{...block,status:actual?.status||null});
+        Object.assign(liveQueueScanDiagnostic,{result:"claim-skipped",lastClaimSkip:{streamId:ref.key,...block,at:Date.now()}});
+        if(block.until&&["Retry cooldown","Giving previous worker a chance to reuse its local checkpoint"].includes(block.reason))scheduleLiveQueueScan(block.until-Date.now()+250);
+        else if(!liveQueueBlock(actual))scheduleLiveQueueScan(3000);
+        return null;
+    }
     let expiresAt=Number(result.snapshot.val()?.renderLease?.expiresAt||0),lost=false,ticking=false,released=false,shutdownReason=null;
     let mutationTail=Promise.resolve(),lastAck=Date.now(),lastLeaseError=null;
     const leaseRef=ref.child("renderLease"),pauseRef=ref.child("pauseRequested"),controller=new AbortController();
@@ -4110,6 +4138,9 @@ async function scanLiveRecordingQueue(){
         const jobs=(await db.ref("liveRecordings").get()).val()||{};
         await recoverKnownEndedLiveRecordings(db,jobs);
         const eligible=Object.entries(jobs).filter(([id,job])=>validLiveId(id)&&liveQueueEligible(job));
+        const now=Date.now();
+        const retryDeadlines=Object.values(jobs).filter(job=>["queued","retry-wait","waiting-for-chunks"].includes(job?.status)).map(job=>liveQueueBlock(job,now)).filter(b=>b?.until&&["Retry cooldown","Giving previous worker a chance to reuse its local checkpoint"].includes(b.reason)).map(b=>b.until);
+        if(retryDeadlines.length)scheduleLiveQueueScan(Math.min(...retryDeadlines)-now+250);
         Object.assign(liveQueueScanDiagnostic,{lastScanAt:Date.now(),eligibleCount:eligible.length,recordingCount:Object.keys(jobs).length,result:eligible.length?"claiming":"idle"});
         // Favor ready, never-attempted jobs; old failed conversions may retry later.
         const rank=job=>job.status==="complete"?4:job.status==="queued"&&Number(job.retryRequestedAt||0)>Date.now()-300000?0:job.status==="queued"&&!Number(job.retryCount||0)?1:job.status==="queued"?2:3;
@@ -4352,7 +4383,7 @@ async function processLiveRecording(streamId) {
         releaseSlot = await acquireLiveRenderSlot("live-" + streamId);
         const ref = liveRecordingRef(streamId);
         lease = await claimLiveRecording(ref);
-        if (!lease) { console.log("LIVE RECORDING CLAIM SKIPPED:",streamId); return false; }
+        if (!lease) return false;
         liveQueueScanDiagnostic.result="claimed";
         console.log("LIVE RECORDING CLAIMED:",streamId,LIVE_RENDER_HOST);
         const job = lease.job;
@@ -4832,8 +4863,8 @@ app.post("/live/recording/admin/check",async(req,res)=>{
             lastAdminRecordingCheck=Date.now();
             void scanLiveAdminCommands();void scanExpiredLiveWorkers();void scanLiveRecordingQueue();
         }
-        const active=activeRenderLeases.get(id);
-        res.json({success:true,version:LIVE_QUEUE_VERSION,worker:LIVE_RENDER_HOST,instance:LIVE_WORKER_INSTANCE,draining:liveWorkerDraining,active:!!active,diagnostics:active?.diagnostics()||null,checkedAt:Date.now(),memoryBytes:process.memoryUsage().rss});
+        const active=activeRenderLeases.get(id),job=(await liveRecordingRef(id).get()).val();
+        res.json({success:true,version:LIVE_QUEUE_VERSION,worker:LIVE_RENDER_HOST,instance:LIVE_WORKER_INSTANCE,draining:liveWorkerDraining,active:!!active,diagnostics:active?.diagnostics()||null,checkedAt:Date.now(),memoryBytes:process.memoryUsage().rss,jobStatus:job?.status||null,jobStage:job?.stage||null,leaseWorker:job?.renderLease?.worker||null,leaseExpiresAt:job?.renderLease?.expiresAt||null,block:liveQueueBlock(job)});
     }catch(error){res.status(401).json({success:false,error:"Could not verify admin access."});}
 });
 app.get("/live/recording/capabilities", (req,res)=>res.set("Cache-Control","no-store").json({success:true,queueVersion:LIVE_QUEUE_VERSION,folderRecovery:true,retryRecording:true}));
