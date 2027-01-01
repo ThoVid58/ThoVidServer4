@@ -3700,7 +3700,8 @@ const liveRecordingChunkUpload = multer({
 const liveRecordingWorkers = new Set();
 // Queue v2 uses a Firebase lease, not an instance-local Set, as the authority.
 // New state names are deliberately not picked up by old workers' startup scan.
-const LIVE_QUEUE_VERSION = 3;
+const LIVE_QUEUE_VERSION = 4;
+const LIVE_AUTO_RECOVERY_VERSION = 1;
 function normalizedLiveMime(value){
     const mime=String(value||"").trim().toLowerCase().split(";")[0];
     return mime==="video/mp4"||mime==="video/webm"?mime:"";
@@ -3743,6 +3744,8 @@ async function claimLiveRecording(ref) {
         if (!liveQueueEligible(job, now)) return;
         return { ...job,
             status:job.status === "complete" ? "complete" : "rendering",
+            stage:job.status === "complete" ? "complete" : "preparing",
+            ...(job.status==="complete"?{}:{segmentsAssembled:0}),
             queueVersion:LIVE_QUEUE_VERSION,
             renderLease:{token,worker:LIVE_RENDER_HOST,expiresAt:now+LIVE_RENDER_LEASE_MS},
             renderWorker:LIVE_RENDER_HOST, updatedAt:now
@@ -3933,20 +3936,51 @@ async function recoverLiveRecordingFolders(){
         if(owned)void scanLiveRecordingQueue();
     }
 }
+// Requeue ended, incomplete legacy manifests with a confirmed segment count.
+function liveAutoRecoveryEligible(job,now=Date.now()){
+    if(!job||!validExpectedLiveCount(Number(job.chunkCount))||!validFileId(job.folderId)||Number(job.renderLease?.expiresAt||0)>now)return false;
+    if(["recording","awaiting-final-count"].includes(job.status))return true;
+    if(["processing","finalizing"].includes(job.status))return now-Number(job.updatedAt||job.endedAt||0)>=LIVE_LEGACY_RENDER_GRACE_MS;
+    if(["needs-attention","failed"].includes(job.status)&&Number(job.autoRecoveryVersion||0)<LIVE_AUTO_RECOVERY_VERSION)return true;
+    return false;
+}
+async function recoverKnownEndedLiveRecordings(db,jobs){
+    const candidates=Object.entries(jobs).filter(([id,job])=>validLiveId(id)&&liveAutoRecoveryEligible(job)).slice(0,20);
+    for(const [id,old] of candidates){
+        try{
+            const live=(await db.ref("liveStreams").child(id).get()).val();
+            if(!live||live.status!=="ended"||live.ownerId!==old.ownerId||live.channelId!==old.channelId)continue;
+            const tx=await liveRecordingRef(id).transaction(job=>{
+                if(job===null)return null;
+                if(!liveAutoRecoveryEligible(job)||job.ownerId!==live.ownerId||job.channelId!==live.channelId||job.status!==old.status||Number(job.chunkCount)!==Number(old.chunkCount))return;
+                const now=Date.now();
+                return {...job,status:"queued",stage:"queued",queueVersion:LIVE_QUEUE_VERSION,autoRecoveryVersion:LIVE_AUTO_RECOVERY_VERSION,
+                    queuedAt:now,updatedAt:now,retryAt:0,retryCount:0,error:null,renderLease:null,recoveredFromExistingManifest:true};
+            },undefined,false);
+            const result=tx.snapshot.val();
+            if(tx.committed&&result?.status==="queued"){
+                jobs[id]=result;
+                console.log("LIVE RECORDING AUTO-REQUEUED:",id,"segments:",result.chunkCount);
+            }
+        }catch(error){console.warn("Live recording automatic recovery:",id,error.message);}
+    }
+}
 let liveQueueScanRunning=false;
 const liveQueueScanDiagnostic={lastScanAt:0,eligibleCount:0,recordingCount:0,result:"not-started"};
 async function scanLiveRecordingQueue(){
     if(!firebaseAdminReady||liveQueueScanRunning||liveRecordingWorkers.size)return;
     liveQueueScanRunning=true;
     try{
-        const jobs=(await firebaseAdmin.database().ref("liveRecordings").get()).val()||{};
+        const db=firebaseAdmin.database();
+        const jobs=(await db.ref("liveRecordings").get()).val()||{};
+        await recoverKnownEndedLiveRecordings(db,jobs);
         const eligible=Object.entries(jobs).filter(([id,job])=>validLiveId(id)&&liveQueueEligible(job));
         Object.assign(liveQueueScanDiagnostic,{lastScanAt:Date.now(),eligibleCount:eligible.length,recordingCount:Object.keys(jobs).length,result:eligible.length?"claiming":"idle"});
         // Favor ready, never-attempted jobs; old failed conversions may retry later.
-        const rank=job=>job.status==="complete"?3:job.status==="queued"&&!Number(job.retryCount||0)?0:job.status==="queued"?1:2;
+        const rank=job=>job.status==="complete"?4:job.status==="queued"&&Number(job.retryRequestedAt||0)>Date.now()-300000?0:job.status==="queued"&&!Number(job.retryCount||0)?1:job.status==="queued"?2:3;
         eligible.sort((a,b)=>rank(a[1])-rank(b[1]) || Number(a[1].queuedAt||a[1].endedAt||0)-Number(b[1].queuedAt||b[1].endedAt||0));
         for(const [id] of eligible){
-            if(await processLiveRecording(id)!==false){liveQueueScanDiagnostic.result="attempt-finished";break;}
+            if(await processLiveRecording(id)!==false){liveQueueScanDiagnostic.result="attempt-finished";if(eligible.length>1)setTimeout(()=>void scanLiveRecordingQueue(),5000).unref();break;}
             liveQueueScanDiagnostic.result="claim-skipped";
         }
     }catch(error){Object.assign(liveQueueScanDiagnostic,{lastScanAt:Date.now(),result:"scan-error"});console.warn("Live recording recovery scan failed:",error.message);}
@@ -4396,7 +4430,36 @@ app.post("/live/recording/finalize/:streamId", async (req,res) => {
     }
 });
 
-app.get("/live/recording/capabilities", (req,res)=>res.set("Cache-Control","no-store").json({success:true,queueVersion:LIVE_QUEUE_VERSION,folderRecovery:true}));
+// A creator can explicitly request retry of an ended job without deleting files
+// or overriding an active worker. All backends share the authoritative queue.
+app.post("/live/recording/retry/:streamId",async(req,res)=>{
+    try{
+        const user=await getBearerUser(req),streamId=String(req.params.streamId||"");
+        if(!validLiveId(streamId))return res.status(400).json({success:false,error:"Invalid recording ID."});
+        const db=firebaseAdmin.database(),live=(await db.ref("liveStreams").child(streamId).get()).val();
+        if(!live||live.status!=="ended")return res.status(409).json({success:false,error:"Only ended livestreams can be recovered."});
+        if(live.ownerId!==user.uid&&user.email!==LIVE_ADMIN_EMAIL)return res.status(403).json({success:false,error:"Not allowed."});
+        const ref=liveRecordingRef(streamId),before=(await ref.get()).val();
+        if(!before||!validExpectedLiveCount(Number(before.chunkCount)))return res.status(409).json({success:false,error:"The original final segment count is required before conversion."});
+        const tx=await ref.transaction(job=>{
+            if(job===null)return null;
+            const now=Date.now();
+            if(job.ownerId!==live.ownerId||job.channelId!==live.channelId||job.status==="complete"||!validExpectedLiveCount(Number(job.chunkCount)))return;
+            if(Number(job.renderLease?.expiresAt||0)>now)return;
+            // A legacy worker has no lease, so do not take a recently active legacy job.
+            if(["finalizing","processing"].includes(job.status)&&now-Number(job.updatedAt||job.endedAt||0)<LIVE_LEGACY_RENDER_GRACE_MS)return;
+            if(Number(job.retryRequestedAt||0)>now-60000)return;
+            return {...job,status:"queued",stage:"queued",queueVersion:LIVE_QUEUE_VERSION,queuedAt:now,retryRequestedAt:now,
+                retryCount:0,retryAt:0,error:null,renderLease:null,updatedAt:now,autoRecoveryVersion:LIVE_AUTO_RECOVERY_VERSION};
+        },undefined,false);
+        const job=tx.snapshot.val();
+        if(!job||job.ownerId!==live.ownerId||job.channelId!==live.channelId)return res.status(409).json({success:false,error:"Recording not available."});
+        if(!tx.committed&&!["queued","rendering","complete"].includes(job.status))return res.status(409).json({success:false,error:"Recording is already processing or retry is temporarily unavailable."});
+        void scanLiveRecordingQueue();
+        res.status(202).json({success:true,status:job.status,queueVersion:LIVE_QUEUE_VERSION,chunkExpected:Number(job.chunkCount)});
+    }catch(error){res.status(error.message==="Sign in is required."?401:500).json({success:false,error:error.message||"Retry request failed."});}
+});
+app.get("/live/recording/capabilities", (req,res)=>res.set("Cache-Control","no-store").json({success:true,queueVersion:LIVE_QUEUE_VERSION,folderRecovery:true,retryRecording:true}));
 app.get("/live/recording/jobs", async(req,res)=>{
     try{
         const user=await getBearerUser(req);
@@ -4405,7 +4468,7 @@ app.get("/live/recording/jobs", async(req,res)=>{
             .sort((a,b)=>Number(b[1].endedAt||b[1].updatedAt||0)-Number(a[1].endedAt||a[1].updatedAt||0)).slice(0,20)
             .map(([streamId,job])=>({streamId,status:job.status,queueVersion:job.queueVersion||1,chunkExpected:job.chunkCount,
                 chunkCount:Object.keys(job.chunks||{}).length,stage:job.stage||null,worker:job.renderWorker||null,
-                title:job.title||"Live stream",videoId:job.videoId||null,error:job.error||null,endedAt:job.endedAt||0}));
+                title:job.title||"Live stream",videoId:job.videoId||null,error:job.error||null,endedAt:job.endedAt||0,segmentsAssembled:Number(job.segmentsAssembled||0)}));
         if(jobs.some(job=>["queued","retry-wait","waiting-for-chunks","rendering"].includes(job.status)))void scanLiveRecordingQueue();
         res.set("Cache-Control","no-store").json({success:true,jobs});
     }catch(error){res.status(error.message==="Sign in is required."?401:500).json({success:false,error:error.message||"Could not read your recording queue."});}
