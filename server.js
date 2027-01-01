@@ -3721,6 +3721,9 @@ function liveQueueEligible(job, now = Date.now()) {
 async function claimLiveRecording(ref) {
     const token = crypto.randomBytes(24).toString("hex");
     const result = await ref.transaction(job => {
+        // An initial uncached null can precede the real remote record. A null
+        // compare-and-set forces Firebase to retry on a non-null remote value.
+        if (job === null) return null;
         const now = Date.now();
         if (!liveQueueEligible(job, now)) return;
         return { ...job,
@@ -3730,7 +3733,7 @@ async function claimLiveRecording(ref) {
             renderWorker:LIVE_RENDER_HOST, updatedAt:now
         };
     }, undefined, false);
-    if (!result.committed) return null;
+    if (!result.committed || result.snapshot.val()?.renderLease?.token !== token) return null;
     let expiresAt=Number(result.snapshot.val()?.renderLease?.expiresAt || 0), lost=false, ticking=false;
     const leaseRef=ref.child("renderLease");
     const heartbeat=setInterval(async()=>{
@@ -3738,10 +3741,11 @@ async function claimLiveRecording(ref) {
         ticking=true;
         try{
             const res=await leaseRef.transaction(value=>{
+                if(value===null)return null;
                 if(!value||value.token!==token||Number(value.expiresAt||0)<=Date.now())return;
                 return {...value,expiresAt:Date.now()+LIVE_RENDER_LEASE_MS};
             },undefined,false);
-            if(!res.committed)lost=true;
+            if(!res.committed || res.snapshot.val()?.token!==token)lost=true;
             else expiresAt=Number(res.snapshot.val()?.expiresAt||0);
         }catch(error){if(Date.now()>=expiresAt)lost=true;console.warn("Live recording heartbeat:",error.message);}
         finally{ticking=false;}
@@ -3759,15 +3763,16 @@ async function claimLiveRecording(ref) {
         async update(patch){
             checkLocal();
             const res=await ref.transaction(job=>{
+                if(job===null)return null;
                 if(!job||job.renderLease?.token!==token||Number(job.renderLease.expiresAt||0)<=Date.now())return;
                 if(job.status==="complete"&&patch.status!=="complete")return;
                 return {...job,...patch};
             },undefined,false);
-            if(!res.committed){lost=true;throw new Error("Recording worker lease lost or recording already completed.");}
+            if(!res.committed || res.snapshot.val()?.renderLease?.token!==token){lost=true;throw new Error("Recording worker lease lost or recording already completed.");}
         },
         async release(){
             clearInterval(heartbeat);
-            await leaseRef.transaction(value=>value?.token===token?null:undefined,undefined,false).catch(()=>{});
+            await leaseRef.transaction(value=>value===null||value?.token===token?null:undefined,undefined,false).catch(()=>{});
         }
     };
 }
@@ -3921,7 +3926,9 @@ async function scanLiveRecordingQueue(){
         const eligible=Object.entries(jobs).filter(([id,job])=>validLiveId(id)&&liveQueueEligible(job));
         eligible.sort((a,b)=>Number(a[1].status==="complete")-Number(b[1].status==="complete") ||
             Number(a[1].queuedAt||a[1].endedAt||0)-Number(b[1].queuedAt||b[1].endedAt||0));
-        if(eligible.length)void processLiveRecording(eligible[0][0]);
+        for(const [id] of eligible){
+            if(await processLiveRecording(id)!==false)break;
+        }
     }catch(error){console.warn("Live recording recovery scan failed:",error.message);}
     finally{liveQueueScanRunning=false;}
 }
@@ -3980,7 +3987,7 @@ async function verifyExistingLiveMp4(d, fileId, streamId) {
 }
 
 async function processLiveRecording(streamId) {
-    if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return;
+    if (!validLiveId(streamId) || liveRecordingWorkers.has(streamId) || !firebaseAdminReady) return false;
 
     liveRecordingWorkers.add(streamId);
     let releaseSlot = null;
@@ -3991,7 +3998,8 @@ async function processLiveRecording(streamId) {
         releaseSlot = await acquireLiveRenderSlot("live-" + streamId);
         const ref = liveRecordingRef(streamId);
         lease = await claimLiveRecording(ref);
-        if (!lease) return;
+        if (!lease) { console.log("LIVE RECORDING CLAIM SKIPPED:",streamId); return false; }
+        console.log("LIVE RECORDING CLAIMED:",streamId,LIVE_RENDER_HOST);
         const job = lease.job;
 
         // A completed MP4 is never rendered again. Only retry leftover chunk cleanup.
