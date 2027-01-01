@@ -3771,6 +3771,147 @@ async function claimLiveRecording(ref) {
         }
     };
 }
+// Recover ended recordings whose browser did not finish the finalize request.
+// A declared expected segment count is mandatory: a contiguous prefix alone
+// cannot prove that the last recording segment has arrived.
+const LIVE_FOLDER_RECOVERY_MS=120000;
+const LIVE_RECOVERY_SCAN_LEASE_MS=180000;
+const LIVE_RECOVERY_MIN_AGE_MS=30000;
+const LIVE_MEDIA_HOSTS=[
+    "https://thovid-server.onrender.com","https://thoserver-2.onrender.com","https://thovidserver-3.onrender.com",
+    "https://thovidserver4.onrender.com","https://thovidserver5.onrender.com","https://thovidserver6.onrender.com",
+    "https://thovidsevrer7.onrender.com","https://thovidsever8.onrender.com","https://thovidserver9.onrender.com"
+];
+function validExpectedLiveCount(n){return Number.isSafeInteger(n)&&n>0&&n<=200000;}
+function completeLiveFolderChunks(files,streamId,expected){
+    if(!validExpectedLiveCount(expected))return null;
+    const chunks={};
+    for(const f of files||[]){
+        if(f.appProperties?.thovidLiveStreamId!==streamId)continue;
+        const match=String(f.name||"").match(/^segment-(\d+)\.bin$/i);
+        if(!match||!validFileId(f.id)||Number(f.size||0)<=0)continue;
+        const i=Number(match[1]);
+        if(!Number.isSafeInteger(i)||i<0||f.appProperties?.thovidLiveChunkId!==streamId+"-"+i)continue;
+        if(i>=expected)return null; // Never silently discard a later valid segment.
+        if(!chunks[i])chunks[i]={fileId:f.id,size:Number(f.size),savedAt:Date.now(),recoveredFromDriveFolder:true};
+    }
+    if(Object.keys(chunks).length!==expected)return null;
+    for(let i=0;i<expected;i++)if(!chunks[i])return null;
+    return chunks;
+}
+async function readLiveFolderFiles(d,folderId,streamId){
+    if(!validFileId(folderId)||!validLiveId(streamId))return [];
+    const result=[];let pageToken;
+    do{
+        const page=await d.files.list({
+            q:"'"+folderId+"' in parents and trashed=false and appProperties has { key='thovidLiveStreamId' and value='"+streamId+"' }",
+            spaces:"drive",pageSize:1000,pageToken,
+            fields:"nextPageToken,files(id,name,size,mimeType,appProperties)"
+        });
+        result.push(...(page.data.files||[]));pageToken=page.data.nextPageToken||undefined;
+    }while(pageToken);
+    return result;
+}
+async function legacyRecordingFleetIsSafe(){
+    const results=await Promise.all(LIVE_MEDIA_HOSTS.map(async host=>{
+        try{
+            const response=await fetch(host+"/live/recording/capabilities",{signal:AbortSignal.timeout(7000),cache:"no-store"});
+            if(response.ok){const data=await response.json();return Number(data.queueVersion)>=2;}
+            if(response.status!==404)return false;
+            // A truly pre-recording server has no recording worker counters.
+            // An old v1 recording worker DOES have them and must not be stolen.
+            const health=await fetch(host+"/health",{signal:AbortSignal.timeout(7000),cache:"no-store"});
+            if(!health.ok)return false;
+            const data=await health.json();
+            return data.ok===true&&!Object.prototype.hasOwnProperty.call(data,"liveRecordingWorkers");
+        }catch{return false;}
+    }));
+    return results.every(Boolean);
+}
+let liveFolderRecoveryRunning=false;
+async function recoverLiveRecordingFolders(){
+    if(!firebaseAdminReady||liveFolderRecoveryRunning)return;
+    liveFolderRecoveryRunning=true;
+    const db=firebaseAdmin.database(),scanRef=db.ref("liveRecordingRecoveryControl"),token=crypto.randomBytes(12).toString("hex");
+    let owned=false;
+    try{
+        const acquired=await scanRef.transaction(state=>{
+            const now=Date.now();
+            if(Number(state?.expiresAt||0)>now||Number(state?.nextScanAt||0)>now)return;
+            return {...(state||{}),token,expiresAt:now+LIVE_RECOVERY_SCAN_LEASE_MS,nextScanAt:now+LIVE_FOLDER_RECOVERY_MS};
+        },undefined,false);
+        if(!acquired.committed)return;
+        owned=true;
+        const [jobSnap,declarationSnap]=await Promise.all([db.ref("liveRecordings").get(),db.ref("liveRecordingDeclarations").get()]);
+        const jobs=jobSnap.val()||{},declarations=declarationSnap.val()||{};
+        // Old processing states have no heartbeat. Only migrate them promptly
+        // once every reachable configured recording server is lease-aware.
+        const legacy=Object.entries(jobs).filter(([id,job])=>validLiveId(id)&&validExpectedLiveCount(Number(job?.chunkCount))&&
+            ["finalizing","processing","failed"].includes(job.status)&&Number(job.retryCount||0)<LIVE_RENDER_MAX_RETRIES&&
+            Date.now()-Number(job.updatedAt||job.endedAt||0)>=300000);
+        if(legacy.length&&await legacyRecordingFleetIsSafe()){
+            for(const [id,previous] of legacy){
+                await liveRecordingRef(id).transaction(job=>{
+                    if(!job||job.status!==previous.status||job.updatedAt!==previous.updatedAt||Number(job.renderLease?.expiresAt||0)>Date.now())return;
+                    return {...job,status:"queued",queueVersion:LIVE_QUEUE_VERSION,queuedAt:job.queuedAt||job.endedAt||Date.now(),retryAt:0,updatedAt:Date.now(),error:null};
+                },undefined,false);
+            }
+        }
+        const candidates=Object.entries(declarations).filter(([id,d])=>validLiveId(id)&&validExpectedLiveCount(Number(d?.chunkCount))&&
+            Date.now()-Number(d.declaredAt||0)>=LIVE_RECOVERY_MIN_AGE_MS&&(!jobs[id]||jobs[id].status==="recording"||jobs[id].status==="awaiting-final-count"));
+        candidates.sort((a,b)=>Number(a[1].lastCheckedAt||0)-Number(b[1].lastCheckedAt||0));
+        const drive=candidates.length?await getDrive():null;
+        for(const [id,decl] of candidates.slice(0,8)){
+            if(Date.now()>=Number(acquired.snapshot.val()?.expiresAt||0)-10000)break;
+            const declRef=db.ref("liveRecordingDeclarations").child(id);
+            await declRef.update({lastCheckedAt:Date.now()});
+            try{
+                const live=(await db.ref("liveStreams").child(id).get()).val();
+                if(!live||live.status!=="ended"||live.ownerId!==decl.ownerId||live.channelId!==decl.channelId)continue;
+                const old=jobs[id]||{};
+                if(old.ownerId&&old.ownerId!==decl.ownerId)continue;
+                const folders=old.folderId?[{id:old.folderId}]:await findByAppProperty("thovidUploadId","live-"+id,"application/vnd.google-apps.folder");
+                let chosen=null,chunks=null;
+                for(const folder of folders){
+                    const files=await readLiveFolderFiles(drive,folder.id,id);
+                    const found=completeLiveFolderChunks(files,id,Number(decl.chunkCount));
+                    if(found){chosen=folder.id;chunks=found;break;}
+                }
+                if(!chosen)continue;
+                const videoId=old.videoId||db.ref("videos").push().key;
+                const result=await liveRecordingRef(id).transaction(job=>{
+                    if(job&&(job.ownerId!==decl.ownerId||!["recording","awaiting-final-count"].includes(job.status)))return;
+                    const now=Date.now();
+                    return {...(job||{}),streamId:id,ownerId:live.ownerId,ownerEmail:live.ownerEmail||"",
+                        channelId:live.channelId,title:live.title||"Live stream",description:live.description||"",
+                        folderId:chosen,videoId:job?.videoId||videoId,serverBase:job?.serverBase||live.serverBase||"",
+                        mimeType:job?.mimeType||decl.mimeType||"video/webm",startedAt:Number(live.createdAt||now),
+                        endedAt:Number(live.endedAt||now),thumbnail:decl.thumbnail||"",sourceMode:decl.sourceMode||"",
+                        chunks,chunkCount:Number(decl.chunkCount),queueVersion:LIVE_QUEUE_VERSION,status:"queued",
+                        queuedAt:now,retryAt:0,error:null,updatedAt:now,recoveredFromDrive:true};
+                },undefined,false);
+                if(result.committed)console.log("LIVE RECORDING FOLDER RECOVERED:",id,"segments:",decl.chunkCount);
+            }catch(error){console.warn("Live recording folder recovery:",id,error.message);}
+        }
+        // Older ended manifests without a declared final count are exposed in
+        // the status UI, but never silently publish a possibly truncated video.
+        const unknown=Object.entries(jobs).filter(([id,j])=>validLiveId(id)&&j?.status==="recording"&&!declarations[id]&&
+            !validExpectedLiveCount(Number(j.chunkCount))&&Object.keys(j.chunks||{}).length>0&&Date.now()-Number(j.lastChunkAt||j.updatedAt||0)>600000);
+        for(const [id,old] of unknown.slice(0,8)){
+            const live=(await db.ref("liveStreams").child(id).get()).val();
+            if(live?.status!=="ended"||live.ownerId!==old.ownerId)continue;
+            await liveRecordingRef(id).transaction(job=>{
+                if(!job||job.status!=="recording"||job.updatedAt!==old.updatedAt||Number(job.chunkCount||0)>0)return;
+                return {...job,status:"awaiting-final-count",error:"End the recording with its exact segment count to safely recover this folder.",updatedAt:Date.now()};
+            },undefined,false);
+        }
+    }catch(error){console.warn("Live recording folder scan failed:",error.message);}
+    finally{
+        if(owned)await scanRef.transaction(state=>state?.token===token?{nextScanAt:Date.now()+LIVE_FOLDER_RECOVERY_MS,expiresAt:0}:undefined,undefined,false).catch(()=>{});
+        liveFolderRecoveryRunning=false;
+        if(owned)void scanLiveRecordingQueue();
+    }
+}
 let liveQueueScanRunning=false;
 async function scanLiveRecordingQueue(){
     if(!firebaseAdminReady||liveQueueScanRunning||liveRecordingWorkers.size)return;
@@ -4155,6 +4296,27 @@ app.post("/live/recording/chunk", liveRecordingChunkUpload.single("chunk"), asyn
     }
 });
 
+// The browser declares the exact last index as soon as recording stops,
+ // before the remaining queued segments finish transferring.
+app.post("/live/recording/prepare/:streamId",async(req,res)=>{
+    try{
+        const user=await getBearerUser(req),streamId=String(req.params.streamId||""),chunkCount=Number(req.body?.chunkCount);
+        if(!validLiveId(streamId)||!validExpectedLiveCount(chunkCount))return res.status(400).json({success:false,error:"Invalid recording declaration."});
+        const db=firebaseAdmin.database(),live=(await db.ref("liveStreams").child(streamId).get()).val();
+        if(!live)return res.status(404).json({success:false,error:"Livestream not found."});
+        if(live.ownerId!==user.uid&&user.email!==LIVE_ADMIN_EMAIL)return res.status(403).json({success:false,error:"You cannot prepare this recording."});
+        const result=await db.ref("liveRecordingDeclarations").child(streamId).transaction(previous=>{
+            if(previous)return;
+            return {ownerId:live.ownerId,channelId:live.channelId,chunkCount,declaredAt:Date.now(),
+                thumbnail:String(req.body?.thumbnail||"").slice(0,250000),sourceMode:String(req.body?.sourceMode||"").slice(0,40),
+                mimeType:String(req.body?.mimeType||"video/webm").slice(0,80)};
+        },undefined,false);
+        const decl=result.snapshot.val();
+        if(!decl||decl.ownerId!==live.ownerId||Number(decl.chunkCount)!==chunkCount)return res.status(409).json({success:false,error:"Recording declaration already exists with a different count."});
+        res.status(202).json({success:true,chunkExpected:chunkCount});
+        void recoverLiveRecordingFolders();
+    }catch(error){res.status(error.message==="Sign in is required."?401:500).json({success:false,error:error.message||"Could not prepare recording recovery."});}
+});
 app.post("/live/recording/finalize/:streamId", async (req,res) => {
     try {
         const user = await getBearerUser(req);
@@ -4173,6 +4335,8 @@ app.post("/live/recording/finalize/:streamId", async (req,res) => {
         if (!Number.isSafeInteger(chunkCount) || chunkCount < 1 || chunkCount > 200000) {
             return res.status(400).json({success:false,error:"Invalid recording segment count."});
         }
+        const declared=(await firebaseAdmin.database().ref("liveRecordingDeclarations").child(streamId).get()).val();
+        if(declared&&Number(declared.chunkCount)!==chunkCount)return res.status(409).json({success:false,error:"Final segment count does not match the recording declaration."});
         // Idempotent acceptance: a repeated finalize never resets an active or completed job.
         const accepted=await ref.transaction(job=>{
             if(!job||job.ownerId!==live.ownerId)return;
@@ -4195,12 +4359,12 @@ app.post("/live/recording/finalize/:streamId", async (req,res) => {
     }
 });
 
-app.get("/live/recording/capabilities", (req,res)=>res.set("Cache-Control","no-store").json({success:true,queueVersion:LIVE_QUEUE_VERSION}));
+app.get("/live/recording/capabilities", (req,res)=>res.set("Cache-Control","no-store").json({success:true,queueVersion:LIVE_QUEUE_VERSION,folderRecovery:true}));
 app.get("/live/recording/jobs", async(req,res)=>{
     try{
         const user=await getBearerUser(req);
         const snap=await firebaseAdmin.database().ref("liveRecordings").orderByChild("ownerId").equalTo(user.uid).get();
-        const jobs=Object.entries(snap.val()||{}).filter(([id,job])=>validLiveId(id)&&Number(job?.chunkCount||0)>0)
+        const jobs=Object.entries(snap.val()||{}).filter(([id,job])=>validLiveId(id)&&(Number(job?.chunkCount||0)>0||job?.status==="awaiting-final-count"))
             .sort((a,b)=>Number(b[1].endedAt||b[1].updatedAt||0)-Number(a[1].endedAt||a[1].updatedAt||0)).slice(0,20)
             .map(([streamId,job])=>({streamId,status:job.status,queueVersion:job.queueVersion||1,chunkExpected:job.chunkCount,
                 chunkCount:Object.keys(job.chunks||{}).length,stage:job.stage||null,worker:job.renderWorker||null,
@@ -5060,6 +5224,8 @@ server.listen(PORT, "0.0.0.0", () => {
     if (firebaseAdminReady) {
         setTimeout(()=>void scanLiveRecordingQueue(),5000).unref();
         setInterval(()=>void scanLiveRecordingQueue(),45000).unref();
+        setTimeout(()=>void recoverLiveRecordingFolders(),12000).unref();
+        setInterval(()=>void recoverLiveRecordingFolders(),LIVE_FOLDER_RECOVERY_MS+10000).unref();
     }
     const address = server.address();
     console.log("ThoVid server started and accepting connections.");
